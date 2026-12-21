@@ -1,6 +1,7 @@
 // Patched for Swift Shifter: the original imports @preview/xarrow (GPL-3.0,
-// and a network fetch); ../../xarrow.typ is our own replacement. `\KaTeX`
-// also no longer uses `kai`, which typst 0.15 removed.
+// and a network fetch); ../../xarrow.typ is our own replacement. Neither
+// `\KaTeX` nor `\bra` and the like use the symbols typst 0.15 removed (`kai`,
+// `angle.l`). The other changes are listed in ../../README.md.
 #import "../../xarrow.typ": xarrow
 
 #import "../prelude.typ": *
@@ -24,6 +25,9 @@
   "purple": rgb(128, 0, 128),
   "teal": rgb(0, 128, 128),
   "olive": rgb(128, 128, 0),
+  // xcolor's other base colours.
+  "lime": rgb(191, 255, 0),
+  "violet": rgb(128, 0, 128),
 )
 #let get-tex-str-from-arr(arr) = arr.filter(it => it != [ ] and it != [#math.zws]).map(it => it.text).sum()
 #let get-tex-str(tex) = if tex.has("children") {
@@ -31,8 +35,21 @@
 } else {
   tex.text
 }
+// xcolor's mixes too: `red!30` is 30% red and the rest white, `red!30!blue`
+// 30% red and the rest blue, and each further `!` mixes again.
 #let get-tex-color-from-arr(arr) = {
-  mitex-color-map.at(lower(get-tex-str-from-arr(arr)), default: none)
+  let (name, ..mixes) = lower(get-tex-str-from-arr(arr)).split("!")
+  let color = mitex-color-map.at(name, default: none)
+  for i in range(0, mixes.len(), step: 2) {
+    let percent = mixes.at(i)
+    let other = mitex-color-map.at(mixes.at(i + 1, default: "white"), default: none)
+    if color == none or other == none or percent.match(regex("^\\d+(\\.\\d*)?$")) == none {
+      return none
+    }
+    let percent = calc.min(float(percent), 100)
+    color = color.mix((color, percent), (other, 100 - percent), space: rgb)
+  }
+  color
 }
 #let get-tex-color(texcolor) = if texcolor.has("children") {
   get-tex-color-from-arr(texcolor.children)
@@ -89,6 +106,24 @@
 } else {
   math.zws
 }
+// `eqnarray`, which `typst/math.rs` writes as a marked `aligned`. Its three
+// columns are set right, centred and left, but typst's alignment points
+// alternate right and left: an empty column after each row's second point
+// sets the third left. Otherwise it's set as `aligned` is.
+#let _align-point = $&$.body
+#let eqnarray-handle = define-env(none, kind: "is-math", alias: "eqnarray", handle: call-or-ignore(it => {
+  let rows = ()
+  let points = 0
+  for child in if it.has("children") { it.children } else { (it,) } {
+    if child.func() == linebreak { points = 0 }
+    rows.push(child)
+    if child.func() == _align-point.func() {
+      points += 1
+      if points == 2 { rows.push(_align-point) }
+    }
+  }
+  pad(y: 0.2em, block(math.op(math.display(rows.join()))))
+}))
 #let ignore-me = (..args) => { }
 #let ignore-sym = define-sym("")
 
@@ -281,7 +316,7 @@
   // Accents
   "not": define-cmd(1, alias: "cancel"),
   cancel: define-cmd(1),
-  xcancel: define-cmd(1, handle: math.cancel),
+  xcancel: define-cmd(1, handle: math.cancel.with(cross: true)),
   bcancel: define-cmd(1, handle: math.cancel.with(inverted: true)),
   sout: define-cmd(1, handle: math.cancel.with(angle: 90deg)),
   grave: define-cmd(1, alias: "grave"),
@@ -403,8 +438,9 @@
   // Limits
   max: sym,
   min: sym,
-  argmax: sym,
-  argmin: sym,
+  // typst has no `argmax`: an operator, as `\injlim` is.
+  argmax: of-sym(math.op("arg\u{2009}max", limits: true)),
+  argmin: of-sym(math.op("arg\u{2009}min", limits: true)),
   sup: sym,
   inf: sym,
   sum: sym,
@@ -960,6 +996,7 @@
   mathllap: lap-handle(-1),
   mathrlap: lap-handle(0),
   sideset: sideset-handle,
+  eqnarray: eqnarray-handle,
   mathring: define-cmd(1, handle: it => math.circle(it)),
   nobreak: ignore-sym,
   noexpand: ignore-sym,
@@ -1012,12 +1049,12 @@
   pod: define-cmd(1, handle: it => $quad (it)$),
   "set": define-cmd(1, handle: it => $\{it\}$),
   Set: define-cmd(1, handle: it => $lr(\{it\})$),
-  bra: define-cmd(1, handle: it => $angle.l it|$),
-  Bra: define-cmd(1, handle: it => $lr(angle.l it|)$),
-  ket: define-cmd(1, handle: it => $|it angle.r$),
-  Ket: define-cmd(1, handle: it => $lr(|it angle.r)$),
-  braket: define-cmd(1, handle: it => $angle.l it angle.r$),
-  Braket: define-cmd(1, handle: it => $lr(angle.l it angle.r)$),
+  bra: define-cmd(1, handle: it => $chevron.l it|$),
+  Bra: define-cmd(1, handle: it => $lr(chevron.l it|)$),
+  ket: define-cmd(1, handle: it => $|it chevron.r$),
+  Ket: define-cmd(1, handle: it => $lr(|it chevron.r)$),
+  braket: define-cmd(1, handle: it => $chevron.l it chevron.r$),
+  Braket: define-cmd(1, handle: it => $lr(chevron.l it chevron.r)$),
   fbox: define-cmd(1, handle: it => box(stroke: 0.5pt, $it$)),
   hbox: define-cmd(1, handle: it => it),
   // Matrices
@@ -1049,9 +1086,10 @@
       arr.at(calc.min(pos, arr.len() - 1))
     }
     let align-map = ("l": left, "c": center, "r": right)
-    set align(align-map.at(array-at(arg0, 0)))
     pad(y: 0.2em, grid(
       columns: m,
+      // Each column as its letter says (the original set them all as the first).
+      align: (column, _) => align-map.at(array-at(arg0, column)),
       column-gutter: 0.5em,
       row-gutter: 0.5em,
       ..matrix.flatten().map(it => $it$)
