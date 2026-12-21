@@ -769,6 +769,100 @@ fn native_uti_for_ext(ext: &str) -> Option<&'static str> {
     }
 }
 
+/// Put the image file at `path` on the macOS pasteboard. We write the
+/// file's own bytes under its native UTI so that pasting into Finder (or
+/// any UTI-aware receiver) preserves the actual format the user just
+/// converted to — pasting a GIF must yield a GIF, not a PNG re-encoding.
+/// We also include a `public.png` re-encoding for receivers that only
+/// know PNG (e.g. some chat apps and web inputs).
+#[cfg(target_os = "macos")]
+fn write_image_file_to_pasteboard_macos(path: &str, ext: &str) -> Result<(), String> {
+    let raw_bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let native_uti = native_uti_for_ext(ext);
+
+    // Formats every macOS receiver decodes via NSImage / Core Graphics.
+    // Writing *only* the native UTI lets the OS auto-derive TIFF/PICT/etc.,
+    // and—crucially—makes apps that pick "the most specific" type land on
+    // the format the user actually asked for. Pasting a GIF must yield a
+    // GIF, not a PNG re-encoding.
+    let native_is_universal =
+        matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "tiff" | "tif" | "bmp");
+
+    let mut reps: Vec<(&str, &[u8])> = Vec::with_capacity(2);
+    if let Some(uti) = native_uti {
+        reps.push((uti, raw_bytes.as_slice()));
+    }
+
+    // For formats macOS doesn't decode natively (WebP, AVIF, HEIC on older
+    // systems), also publish a PNG re-encoding so plain `public.png`
+    // consumers can still paste.
+    let png_bytes_opt: Option<Vec<u8>> = if native_is_universal {
+        None
+    } else if ext == "avif" {
+        // `image` has no AVIF decoder (#195), so macOS decodes it, as it
+        // can from macOS 13. Before that, the AVIF bytes go on alone.
+        png_from_macos_decoder(&raw_bytes)
+    } else {
+        let img = image::open(path).map_err(|e| e.to_string())?;
+        let mut buf: Vec<u8> = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Some(buf)
+    };
+    if let Some(ref png_bytes) = png_bytes_opt {
+        reps.push(("public.png", png_bytes.as_slice()));
+    }
+
+    write_image_to_pasteboard_macos(&reps)
+}
+
+/// `bytes` re-encoded as PNG by macOS's own image decoder (ImageIO,
+/// through `NSBitmapImageRep`), or `None` if it can't read them.
+#[cfg(target_os = "macos")]
+fn png_from_macos_decoder(bytes: &[u8]) -> Option<Vec<u8>> {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSData;
+
+    /// `NSBitmapImageFileTypePNG`.
+    const PNG_FILE_TYPE: usize = 4;
+
+    autoreleasepool(|_| unsafe {
+        let rep_class = AnyClass::get(c"NSBitmapImageRep")?;
+        let data = NSData::with_bytes(bytes);
+        let rep: *mut AnyObject = msg_send![rep_class, imageRepWithData: &*data];
+        if rep.is_null() {
+            return None;
+        }
+        let dict_class = AnyClass::get(c"NSDictionary")?;
+        let no_properties: *mut AnyObject = msg_send![dict_class, dictionary];
+        let png: *mut AnyObject =
+            msg_send![rep, representationUsingType: PNG_FILE_TYPE, properties: no_properties];
+        if png.is_null() {
+            return None;
+        }
+        let len: usize = msg_send![png, length];
+        let ptr: *const u8 = msg_send![png, bytes];
+        if len == 0 || ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr, len).to_vec())
+    })
+}
+
+/// Put a reference to the file at `path` on the clipboard (`CF_HDROP` on
+/// Windows, `text/uri-list` on Linux). Pasting it into a file manager, or
+/// into a chat or web page that takes files, gives the file; an app that
+/// takes only pixels gets nothing. tauri's clipboard plugin can't write
+/// file references, so this goes to arboard, the library under it.
+#[cfg(not(target_os = "macos"))]
+fn write_file_reference_to_clipboard(path: &str) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set().file_list(&[path]))
+        .map_err(|e| format!("Couldn't put {path} on the clipboard: {e}"))
+}
+
 #[tauri::command]
 pub async fn copy_file_to_clipboard(app: AppHandle, path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
@@ -779,54 +873,16 @@ pub async fn copy_file_to_clipboard(app: AppHandle, path: String) -> Result<(), 
             .unwrap_or_default();
 
         if IMAGE_EXTS.contains(&ext.as_str()) {
-            // On macOS, go direct to NSPasteboard. We write the file's
-            // own bytes under its native UTI so that pasting into Finder
-            // (or any UTI-aware receiver) preserves the actual format
-            // the user just converted to — pasting a GIF must yield a
-            // GIF, not a PNG re-encoding. We also include a `public.png`
-            // re-encoding for receivers that only know PNG (e.g. some
-            // chat apps and web inputs).
             #[cfg(target_os = "macos")]
-            {
-                let raw_bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let native_uti = native_uti_for_ext(&ext);
-
-                // Formats every macOS receiver decodes via NSImage / Core
-                // Graphics. Writing *only* the native UTI lets the OS
-                // auto-derive TIFF/PICT/etc., and—crucially—makes apps
-                // that pick "the most specific" type land on the format
-                // the user actually asked for. Pasting a GIF must yield
-                // a GIF, not a PNG re-encoding.
-                let native_is_universal = matches!(
-                    ext.as_str(),
-                    "png" | "jpg" | "jpeg" | "gif" | "tiff" | "tif" | "bmp"
-                );
-
-                let mut reps: Vec<(&str, &[u8])> = Vec::with_capacity(2);
-                if let Some(uti) = native_uti {
-                    reps.push((uti, raw_bytes.as_slice()));
-                }
-
-                // For formats macOS doesn't decode natively (WebP, AVIF,
-                // HEIC on older systems), also publish a PNG re-encoding
-                // so plain `public.png` consumers can still paste.
-                let png_bytes_opt: Option<Vec<u8>> = if native_is_universal {
-                    None
-                } else {
-                    let img = image::open(&path).map_err(|e| e.to_string())?;
-                    let mut buf: Vec<u8> = Vec::new();
-                    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-                        .map_err(|e| e.to_string())?;
-                    Some(buf)
-                };
-                if let Some(ref png_bytes) = png_bytes_opt {
-                    reps.push(("public.png", png_bytes.as_slice()));
-                }
-
-                return write_image_to_pasteboard_macos(&reps);
-            }
+            return write_image_file_to_pasteboard_macos(&path, &ext);
             #[cfg(not(target_os = "macos"))]
             {
+                // Neither Windows nor Linux has an AVIF decoder we can
+                // count on, and `image` has none (#195), so AVIF goes on
+                // as the file itself, as a file manager's copy does.
+                if ext == "avif" {
+                    return write_file_reference_to_clipboard(&path);
+                }
                 let img = image::open(&path).map_err(|e| e.to_string())?;
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
@@ -1539,6 +1595,54 @@ mod tests {
             "=== read_file_path_from_pasteboard() = {:?} ===",
             read_file_path_from_pasteboard()
         );
+    }
+
+    /// An 8×6 AVIF made from a PNG in `dir` as the app makes one, since
+    /// `image` can't decode AVIF to check against (#195).
+    #[cfg(target_os = "macos")]
+    fn avif_fixture(dir: &std::path::Path) -> String {
+        let png = dir.join("in.png");
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 40, 90, 255]))
+            .save(&png)
+            .unwrap();
+        crate::converter::image::convert_to_avif(
+            png.to_str().unwrap(),
+            80,
+            Some(dir.to_str().unwrap()),
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copying_avif_puts_its_bytes_and_a_png_on_the_pasteboard() {
+        let _pasteboard = pasteboard_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let avif = avif_fixture(dir.path());
+        write_image_file_to_pasteboard_macos(&avif, "avif").expect("copying an AVIF failed");
+        assert_eq!(
+            pasteboard_data_for_uti("public.avif").expect("no public.avif on the pasteboard"),
+            std::fs::read(&avif).unwrap(),
+        );
+        let png = pasteboard_data_for_uti("public.png").expect("no PNG for PNG-only receivers");
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (8, 6));
+        // AVIF is lossy and macOS converts color, so only close.
+        let [r, g, b, a] = decoded.get_pixel(3, 3).0;
+        assert!(
+            r.abs_diff(200) < 16 && g.abs_diff(40) < 16 && b.abs_diff(90) < 16 && a == 255,
+            "decoded pixel {:?} isn't the fixture's color",
+            [r, g, b, a],
+        );
+        pb_clear();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_decoder_gives_none_for_what_it_cannot_read() {
+        assert_eq!(png_from_macos_decoder(b"not an image"), None);
     }
 
     #[cfg(target_os = "macos")]
