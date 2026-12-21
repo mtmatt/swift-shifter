@@ -1,6 +1,7 @@
 //! New versions of the app: asking GitHub for one, and installing it where
 //! that's safe. Elsewhere the UI links to the release page instead.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -94,22 +95,42 @@ impl UpdateInfo {
 }
 
 /// Whether an app running as `exe` from `bundle` updates itself safely.
-/// Linux doesn't: nothing yet sees that `latest.json` gives an install its
-/// own package, and the updater writes any package over an AppImage
-/// unchecked. A plain binary (`cargo binstall`) has no bundle to replace;
-/// on macOS `bundle_type` says `App` for one too.
-fn installs_in_place(bundle: Option<BundleType>, exe: &Path) -> bool {
+/// On Linux, `latest.json` gives each package its own entry
+/// (`linux-x86_64-deb`, …), which the updater picks by bundle type, and it
+/// installs only a download of that type. An AppImage's binary run from a
+/// folder the user unpacked it to has no AppImage to replace, and a plain
+/// binary (`cargo binstall`) no bundle; on macOS `bundle_type` says `App`
+/// for one too.
+fn installs_in_place(bundle: Option<BundleType>, exe: &Path, appimage: Option<&OsStr>) -> bool {
     match bundle {
-        Some(BundleType::Msi | BundleType::Nsis) => true,
+        Some(BundleType::Msi | BundleType::Nsis | BundleType::Deb | BundleType::Rpm) => true,
         Some(BundleType::App) => exe
             .ancestors()
             .any(|dir| dir.extension().is_some_and(|ext| ext == "app")),
+        Some(BundleType::AppImage) => runs_from_appimage(exe, appimage),
         _ => false,
     }
 }
 
+/// Whether `exe` runs from an AppImage, which its runtime mounts at
+/// `$TMPDIR/.mount_<name><hash>`, or without FUSE, extracts to
+/// `$TMPDIR/appimage_extracted_<hash>`. Either way the runtime sets
+/// `APPIMAGE` to the file, which is what the updater replaces (when unset
+/// or empty, the updater would fall back to `current_exe()`).
+fn runs_from_appimage(exe: &Path, appimage: Option<&OsStr>) -> bool {
+    appimage.is_some_and(|path| !path.is_empty())
+        && exe.ancestors().any(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with(".mount_") || name.starts_with("appimage_extracted_")
+                })
+        })
+}
+
 fn can_install() -> bool {
-    current_exe().is_ok_and(|exe| installs_in_place(bundle_type(), &exe))
+    let appimage = std::env::var_os("APPIMAGE");
+    current_exe().is_ok_and(|exe| installs_in_place(bundle_type(), &exe, appimage.as_deref()))
 }
 
 /// How far `done` bytes are through `total`, as a percentage.
@@ -161,22 +182,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_macos_apps_and_windows_installers_update_in_place() {
-        let cargo_bin = Path::new("/home/a/.cargo/bin/swift-shifter");
-        let app = Path::new("/Applications/Swift Shifter.app/Contents/MacOS/swift-shifter");
-        assert!(installs_in_place(Some(BundleType::Msi), cargo_bin));
-        assert!(installs_in_place(Some(BundleType::Nsis), cargo_bin));
-        assert!(installs_in_place(Some(BundleType::App), app));
-        assert!(!installs_in_place(Some(BundleType::App), cargo_bin));
+    fn installers_and_linux_packages_update_in_place() {
+        // Installing a package updates the copy it installed, wherever the
+        // binary runs from.
+        let usr_bin = Path::new("/usr/bin/swift-shifter");
         for bundle in [
-            Some(BundleType::Deb),
-            Some(BundleType::Rpm),
-            Some(BundleType::AppImage),
-            None,
+            BundleType::Msi,
+            BundleType::Nsis,
+            BundleType::Deb,
+            BundleType::Rpm,
         ] {
             let name = format!("{bundle:?}");
-            assert!(!installs_in_place(bundle, cargo_bin), "{name}");
+            assert!(installs_in_place(Some(bundle), usr_bin, None), "{name}");
         }
+    }
+
+    #[test]
+    fn apps_and_appimages_update_in_place_only_when_run_from_one() {
+        let app = Path::new("/Applications/Swift Shifter.app/Contents/MacOS/swift-shifter");
+        assert!(installs_in_place(Some(BundleType::App), app, None));
+
+        let appimage = Some(OsStr::new("/home/a/Swift-Shifter.AppImage"));
+        let mounted = Path::new("/tmp/.mount_Swift_a1B2c3/usr/bin/swift-shifter");
+        let extracted = Path::new("/tmp/appimage_extracted_0123abcd/usr/bin/swift-shifter");
+        assert!(installs_in_place(
+            Some(BundleType::AppImage),
+            mounted,
+            appimage
+        ));
+        assert!(installs_in_place(
+            Some(BundleType::AppImage),
+            extracted,
+            appimage
+        ));
+
+        // Without APPIMAGE set and non-empty, the updater falls back to
+        // current_exe() instead of replacing an AppImage.
+        assert!(!installs_in_place(
+            Some(BundleType::AppImage),
+            mounted,
+            None
+        ));
+        assert!(!installs_in_place(
+            Some(BundleType::AppImage),
+            mounted,
+            Some(OsStr::new(""))
+        ));
+
+        // Not run from a bundle, there's none to replace — even if APPIMAGE
+        // happens to be set in the environment.
+        let cargo_bin = Path::new("/home/a/.cargo/bin/swift-shifter");
+        let unpacked = Path::new("/home/a/squashfs-root/usr/bin/swift-shifter");
+        assert!(!installs_in_place(Some(BundleType::App), cargo_bin, None));
+        assert!(!installs_in_place(
+            Some(BundleType::AppImage),
+            unpacked,
+            None
+        ));
+        assert!(!installs_in_place(
+            Some(BundleType::AppImage),
+            unpacked,
+            appimage
+        ));
+    }
+
+    #[test]
+    fn a_binary_from_no_known_bundle_never_updates_in_place() {
+        // What `cargo binstall` installs on Linux and Windows: the bundler
+        // left it unmarked.
+        let cargo_bin = Path::new("/home/a/.cargo/bin/swift-shifter");
+        assert!(!installs_in_place(None, cargo_bin, None));
+        let mounted = Path::new("/tmp/.mount_Swift_a1B2c3/usr/bin/swift-shifter");
+        assert!(!installs_in_place(
+            None,
+            mounted,
+            Some(OsStr::new("/home/a/Swift-Shifter.AppImage"))
+        ));
     }
 
     #[test]
