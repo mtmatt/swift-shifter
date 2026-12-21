@@ -12,12 +12,14 @@
 //! macros with no arguments defined before it expanded
 //! (`\input{\chapterfile}`). Past [`MAX_DEPTH`], [`MAX_FILES`] or what the
 //! source may grow to, a command is left unread. Each such command, and
-//! one naming a file that isn't there, shows nothing, and is counted for a
-//! warning. `TEXINPUTS` isn't looked in.
+//! one naming a file that isn't there, shows nothing, and a warning names
+//! it (see [`written`]). `TEXINPUTS` isn't looked in.
 //!
 //! Known limit: a chapter read in by a macro with arguments
 //! (`\newcommand{\load}[1]{\input{chapters/#1}}` then `\load{one}`) is
-//! lost: the reader finds files before macros with arguments are expanded.
+//! lost, with a warning the reader gives where it's called, naming
+//! `\input{chapters/one}`: the reader finds files before macros with
+//! arguments are expanded.
 //! Reading such calls before parsing was tried and left out (#73 item 22c,
 //! four review rounds). A call read there ran where LaTeX wouldn't run it,
 //! as in an optional argument's default or a definition's body, or took a
@@ -48,30 +50,31 @@ const MIN_GROWTH: usize = 16 << 20;
 /// A document's source with the files it reads in it.
 pub(super) struct Inlined {
     pub(super) source: String,
-    /// The commands naming a file that wasn't found.
-    missing: usize,
+    /// The commands naming a file that wasn't found, as written (see
+    /// [`written`]).
+    missing: Vec<String>,
     /// Those left unread past the limits.
-    cut_short: usize,
+    cut_short: Vec<String>,
 }
 
 impl Inlined {
-    /// What was left unread, as warnings.
+    /// What was left unread, as warnings naming it.
     pub(super) fn warnings(&self) -> Vec<Warning> {
-        let warning = |count, one, many| Warning {
+        let warning = |commands: &[String], one, many| Warning {
             one,
             many,
-            count,
+            count: commands.len(),
             line: None,
-            detail: None,
+            detail: listed(commands),
         };
         [
             warning(
-                self.missing,
+                &self.missing,
                 "file the document reads wasn't found",
                 "files the document reads weren't found",
             ),
             warning(
-                self.cut_short,
+                &self.cut_short,
                 "file read in too often or too deep wasn't read",
                 "files read in too often or too deep weren't read",
             ),
@@ -80,6 +83,41 @@ impl Inlined {
         .filter(|warning| warning.count > 0)
         .collect()
     }
+}
+
+/// How many commands a warning's detail names at most (see [`listed`]).
+const MAX_LISTED: usize = 5;
+
+/// `commands`, as written, for a warning's detail: the first few of them
+/// that differ, and how many more there are. `None` for none.
+pub(super) fn listed(commands: &[String]) -> Option<String> {
+    let mut distinct: Vec<&str> = Vec::new();
+    for command in commands {
+        if !distinct.contains(&command.as_str()) {
+            distinct.push(command);
+        }
+    }
+    let shown = distinct
+        .iter()
+        .take(MAX_LISTED)
+        .copied()
+        .collect::<Vec<_>>();
+    let more = distinct.len() - shown.len();
+    let shown = shown.join(", ");
+    match more {
+        0 if shown.is_empty() => None,
+        0 => Some(shown),
+        more => Some(format!("{shown} and {more} more")),
+    }
+}
+
+/// `command` with `args`, as a warning names it: `\subimport{dir/}{file}`.
+pub(super) fn written(command: &str, args: &[impl AsRef<str>]) -> String {
+    let args: String = args
+        .iter()
+        .map(|arg| format!("{{{}}}", arg.as_ref()))
+        .collect();
+    format!("{command}{args}")
 }
 
 /// `source`, a document in `dir`, with the files it reads in it.
@@ -93,8 +131,8 @@ pub(super) fn inlined(source: &str, dir: &Path) -> Inlined {
         growth_left: source.len().saturating_mul(GROWTH_PER_BYTE).max(MIN_GROWTH),
         inlined: Inlined {
             source: String::new(),
-            missing: 0,
-            cut_short: 0,
+            missing: Vec::new(),
+            cut_short: Vec::new(),
         },
     };
     let source = reading.read_in(source, &Scope::default(), 0);
@@ -388,6 +426,13 @@ impl Reading {
                 }
                 continue;
             }
+            // A macro's parameter: what a call names is found, if at all,
+            // where it's called, which the reader says it isn't (see
+            // `Reader::command`).
+            if args.iter().any(|arg| arg.contains('#')) {
+                continue;
+            }
+            let written = written(named.command, &args);
             // As written, or else with the macros before it expanded
             // (`\input{\chapterfile}`).
             let found = paths::find(named.command, &args, scope, exists).or_else(|| {
@@ -402,13 +447,13 @@ impl Reading {
             });
             let Some(found) = found else {
                 // A name a macro makes that isn't defined so isn't found.
-                self.inlined.missing += 1;
+                self.inlined.missing.push(written);
                 continue;
             };
             // Wherever it is, as LaTeX reads it: outside the document's
             // folder too (`../shared`).
             let path = paths::tex_file(&found.path, exists);
-            let Some(read) = self.read(&path, depth) else {
+            let Some(read) = self.read(&path, depth, written) else {
                 continue;
             };
             let read = self.read_in(&read, &found.scope, depth + 1);
@@ -435,27 +480,27 @@ impl Reading {
     }
 
     /// The text of the file at `path`, from the document's folder, to be read
-    /// `depth` files deep; `None` past the limits, or where it can't be
-    /// read, which is counted as missing.
-    fn read(&mut self, path: &str, depth: usize) -> Option<String> {
+    /// `depth` files deep, for the command `written`; `None` past the
+    /// limits, or where it can't be read, which is counted as missing.
+    fn read(&mut self, path: &str, depth: usize, written: String) -> Option<String> {
         if depth >= MAX_DEPTH || self.files >= MAX_FILES {
-            self.inlined.cut_short += 1;
+            self.inlined.cut_short.push(written);
             return None;
         }
         let file = self.dir.join(path);
         // Its size first: one too big isn't read at all.
         let size = std::fs::metadata(&file).map(|metadata| metadata.len());
         if size.is_ok_and(|size| size > self.growth_left as u64) {
-            self.inlined.cut_short += 1;
+            self.inlined.cut_short.push(written);
             return None;
         }
         let Ok(bytes) = std::fs::read(&file) else {
-            self.inlined.missing += 1;
+            self.inlined.missing.push(written);
             return None;
         };
         // It may have grown since.
         let Some(growth_left) = self.growth_left.checked_sub(bytes.len()) else {
-            self.inlined.cut_short += 1;
+            self.inlined.cut_short.push(written);
             return None;
         };
         self.growth_left = growth_left;
@@ -707,10 +752,75 @@ mod tests {
             counts(&warnings),
             [("file the document reads wasn't found", 2)]
         );
-        // Its name past a space isn't its text either.
-        let (blocks, _) = read_with(&[], "a \\input {nope} b");
+        assert_eq!(
+            warnings[0].message(),
+            "2 files the document reads weren't found: \\input{nope}, \\import{a/}{b}"
+        );
+        // Its name past a space isn't its text either, nor said again.
+        let (blocks, warnings) = read_with(&[], "a \\input {nope} b");
         assert_eq!(blocks, read_with(&[], "a \\input{nope} b").0);
         assert!(!format!("{blocks:?}").contains("nope"));
+        assert_eq!(
+            counts(&warnings),
+            [("file the document reads wasn't found", 1)]
+        );
+    }
+
+    /// A file a macro's call names is found, if at all, where it's called,
+    /// which the reader can't read in (see the module's known limit): a
+    /// warning names it there. One no call names, or one named as written
+    /// in the macro, isn't said again.
+    #[test]
+    fn a_file_a_macro_s_call_names_is_a_warning() {
+        let files: Files = &[("chapters/one.tex", b"ONE")];
+        let load = "\\newcommand{\\load}[1]{\\input{chapters/#1}}";
+        let (blocks, warnings) = read_with(files, &format!("{load}A \\load{{one}} B"));
+        assert_eq!(blocks, read("A B").0.blocks);
+        assert_eq!(
+            warnings.iter().map(Warning::message).collect::<Vec<_>>(),
+            ["1 file a macro's call reads in wasn't read: \\input{chapters/one}"]
+        );
+        assert_eq!(read_with(files, &format!("{load}A")).1, []);
+        let (_, warnings) = read_with(files, "\\newcommand{\\gone}[1]{\\input{gone}}\\gone{x}");
+        assert_eq!(
+            counts(&warnings),
+            [("file the document reads wasn't found", 1)]
+        );
+    }
+
+    /// What reads a file in that the reader doesn't follow shows nothing,
+    /// with a warning naming it: code, a PDF's pages, a picture, a subfile.
+    #[test]
+    fn files_the_reader_does_not_follow_are_a_warning() {
+        let (doc, warnings) = read(
+            "\\lstinputlisting[language=C]{code/a.c}\\inputminted[x]{cpp}{b.cpp} \\subfile{c} \\verbatiminput*{d} \\InputIfFileExists{e}{yes}{no}\\includepdf[pages=-]{f.pdf}",
+        );
+        assert_eq!(doc.blocks, []);
+        assert_eq!(
+            warnings.iter().map(Warning::message).collect::<Vec<_>>(),
+            [
+                "6 files read in by commands the reader doesn't follow weren't read: \\lstinputlisting{code/a.c}, \\inputminted{b.cpp}, \\subfile{c}, \\verbatiminput{d}, \\InputIfFileExists{e} and 1 more"
+            ]
+        );
+    }
+
+    #[test]
+    fn warnings_list_the_commands_that_differ() {
+        let commands = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(super::listed(&[]), None);
+        assert_eq!(
+            super::listed(&commands(&["a", "b", "a"])).as_deref(),
+            Some("a, b")
+        );
+        assert_eq!(
+            super::listed(&commands(&["a", "b", "c", "d", "e", "f", "g", "a"])).as_deref(),
+            Some("a, b, c, d, e and 2 more")
+        );
     }
 
     /// Files outside the document's folder are read, as LaTeX reads them,
