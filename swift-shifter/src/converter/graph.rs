@@ -150,6 +150,13 @@ pub fn edges() -> Vec<Edge> {
                 "pdf", "md", "html", "txt", "typst", "tex", "rtf", "odt", "docx",
             ],
         ),
+        // MOBI is read only: writing it went with Calibre (see `dropped`).
+        (
+            "mobi",
+            &[
+                "epub", "pdf", "md", "html", "txt", "typst", "tex", "rtf", "odt", "docx",
+            ],
+        ),
         ("pdf", &["epub", "html", "md"]),
         // html is an input only, and rtf, odt and docx are outputs only.
         (
@@ -208,7 +215,7 @@ pub enum Hop {
     PdfToHtml,
     PdfToMd,
     PdfToEpubOrMarker,
-    DocumentNative, // document::native (md/txt/html/epub/typst/tex → md/txt/html/typst/pdf/epub/tex/rtf/odt/docx)
+    DocumentNative, // document::native (md/txt/html/epub/mobi/typst/tex → md/txt/html/typst/pdf/epub/tex/rtf/odt/docx)
 }
 
 /// Classify a single hop. Inputs MUST already be normalized.
@@ -237,7 +244,7 @@ pub fn route_hop(from: &str, to: &str) -> Option<Hop> {
             "epub" => Some(PdfToEpubOrMarker),
             _ => None,
         },
-        "md" | "txt" | "html" | "epub" | "typst" | "tex"
+        "md" | "txt" | "html" | "epub" | "mobi" | "typst" | "tex"
             if crate::converter::document::native::handles(from, to) =>
         {
             Some(DocumentNative)
@@ -333,13 +340,13 @@ pub fn find_path(from_ext: &str, target: &str) -> Option<Vec<String>> {
     shortest_paths(&from).remove(&target)
 }
 
-/// Why a format the app once converted isn't converted any more, for the
-/// message a file of it, or asking for it, gets: MOBI went with Calibre
-/// (#133).
+/// Why the app no longer writes a format it once wrote, for the message
+/// asking for it gets: MOBI output went with Calibre (#133). MOBI files
+/// are read natively (#135).
 pub fn dropped(format: &str) -> Option<&'static str> {
     (normalize_ext(format) == "mobi").then_some(
-        "MOBI isn't supported any more: converting it needed Calibre, \
-         which Swift Shifter no longer uses",
+        "Converting to MOBI isn't supported any more: it needed Calibre, \
+         which Swift Shifter no longer uses. Kindle reads EPUB",
     )
 }
 
@@ -352,9 +359,9 @@ pub fn write_only(format: &str) -> Option<&'static str> {
 }
 
 /// What a file of `ext` gets when nothing converts it: why, for a format
-/// the app dropped or only writes (see [`dropped`], [`write_only`]).
+/// the app only writes (see [`write_only`]).
 pub fn unsupported_file(ext: &str) -> String {
-    match dropped(ext).or_else(|| write_only(ext)) {
+    match write_only(ext) {
         Some(why) => why.to_string(),
         None => format!("Unsupported file type: .{ext}"),
     }

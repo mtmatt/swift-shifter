@@ -3,6 +3,7 @@ pub mod html;
 pub mod latex;
 mod lists;
 pub mod markdown;
+pub mod mobi;
 pub mod plain;
 pub mod typst;
 mod typst_math;
