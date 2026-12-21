@@ -152,17 +152,50 @@ fn test_detect_output_formats_snapshot() {
         ("/x.yml", &["json", "toml", "csv"]),
         ("/x.toml", &["json", "yaml", "csv"]),
         ("/x.csv", &["json", "yaml"]),
-        ("/x.md", &["txt", "html", "pdf", "tex", "typst", "epub"]),
+        (
+            "/x.md",
+            &[
+                "txt", "html", "pdf", "tex", "typst", "epub", "rtf", "odt", "docx",
+            ],
+        ),
         (
             "/x.markdown",
-            &["txt", "html", "pdf", "tex", "typst", "epub"],
+            &[
+                "txt", "html", "pdf", "tex", "typst", "epub", "rtf", "odt", "docx",
+            ],
         ),
-        ("/x.txt", &["md", "html", "pdf", "tex", "typst", "epub"]),
-        ("/x.tex", &["md", "html", "pdf", "typst"]),
-        ("/x.latex", &["md", "html", "pdf", "typst"]),
-        ("/x.typst", &["md", "html", "pdf", "tex", "txt", "epub"]),
-        ("/x.typ", &["md", "html", "pdf", "tex", "txt", "epub"]),
-        ("/x.epub", &["pdf", "md", "html", "txt", "typst", "tex"]),
+        (
+            "/x.txt",
+            &[
+                "md", "html", "pdf", "tex", "typst", "epub", "rtf", "odt", "docx",
+            ],
+        ),
+        (
+            "/x.tex",
+            &["md", "html", "pdf", "typst", "rtf", "odt", "docx"],
+        ),
+        (
+            "/x.latex",
+            &["md", "html", "pdf", "typst", "rtf", "odt", "docx"],
+        ),
+        (
+            "/x.typst",
+            &[
+                "md", "html", "pdf", "tex", "txt", "epub", "rtf", "odt", "docx",
+            ],
+        ),
+        (
+            "/x.typ",
+            &[
+                "md", "html", "pdf", "tex", "txt", "epub", "rtf", "odt", "docx",
+            ],
+        ),
+        (
+            "/x.epub",
+            &[
+                "pdf", "md", "html", "txt", "typst", "tex", "rtf", "odt", "docx",
+            ],
+        ),
         ("/x.pdf", &["epub", "html", "md"]),
     ];
     for (path, expected) in cases {
@@ -474,7 +507,12 @@ fn test_html_is_an_input_only() {
     assert_eq!(normalize_ext("htm"), "html");
     let mut direct = direct_targets("html");
     direct.sort();
-    assert_eq!(direct, ["epub", "md", "pdf", "tex", "txt", "typst"]);
+    assert_eq!(
+        direct,
+        [
+            "docx", "epub", "md", "odt", "pdf", "rtf", "tex", "txt", "typst"
+        ]
+    );
     assert_eq!(
         find_path("html", "tex").expect("html reaches tex"),
         ["html", "tex"]

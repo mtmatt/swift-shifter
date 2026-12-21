@@ -125,14 +125,39 @@ pub fn edges() -> Vec<Edge> {
     // for the typst compiler, not for other readers), otherwise 4. So chains
     // pass through md rather than txt or typst.
     let doc: &[(&str, &[&str])] = &[
-        ("md", &["txt", "html", "pdf", "tex", "typst", "epub"]),
-        ("txt", &["md", "html", "pdf", "tex", "typst", "epub"]),
-        ("tex", &["md", "html", "pdf", "typst"]),
-        ("typst", &["md", "html", "pdf", "tex", "txt", "epub"]),
-        ("epub", &["pdf", "md", "html", "txt", "typst", "tex"]),
+        (
+            "md",
+            &[
+                "txt", "html", "pdf", "tex", "typst", "epub", "rtf", "odt", "docx",
+            ],
+        ),
+        (
+            "txt",
+            &[
+                "md", "html", "pdf", "tex", "typst", "epub", "rtf", "odt", "docx",
+            ],
+        ),
+        ("tex", &["md", "html", "pdf", "typst", "rtf", "odt", "docx"]),
+        (
+            "typst",
+            &[
+                "md", "html", "pdf", "tex", "txt", "epub", "rtf", "odt", "docx",
+            ],
+        ),
+        (
+            "epub",
+            &[
+                "pdf", "md", "html", "txt", "typst", "tex", "rtf", "odt", "docx",
+            ],
+        ),
         ("pdf", &["epub", "html", "md"]),
-        // html is an input only.
-        ("html", &["md", "txt", "pdf", "typst", "epub", "tex"]),
+        // html is an input only, and rtf, odt and docx are outputs only.
+        (
+            "html",
+            &[
+                "md", "txt", "pdf", "typst", "epub", "tex", "rtf", "odt", "docx",
+            ],
+        ),
     ];
     for &(from, tos) in doc {
         for &to in tos {
@@ -183,7 +208,7 @@ pub enum Hop {
     PdfToHtml,
     PdfToMd,
     PdfToEpubOrMarker,
-    DocumentNative, // document::native (md/txt/html/epub/typst/tex → md/txt/html/typst/pdf/epub/tex)
+    DocumentNative, // document::native (md/txt/html/epub/typst/tex → md/txt/html/typst/pdf/epub/tex/rtf/odt/docx)
 }
 
 /// Classify a single hop. Inputs MUST already be normalized.
