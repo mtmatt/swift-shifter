@@ -7,7 +7,9 @@
 //!   of them it couldn't parse.
 //!
 //! The scores go to `target/bench/pdf-md.json` and to stdout, as a table
-//! and in full, for the run's log. A low score doesn't fail the run.
+//! and in full, for the run's log, and each document's Markdown to
+//! `target/bench/pdf-md/<dir>.md`, to be read. A low score doesn't fail
+//! the run.
 
 // Shared with the other benchmark tests; not all of it is used here.
 #[allow(dead_code)]
@@ -19,7 +21,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use bench::cli::{cli_converts, convert, pdf_text, required};
-use bench::run::{each_document, keep_scores, last_line};
+use bench::run::{each_document, keep_scores, last_line, outputs};
 use bench::{Document, compile, manifest, xelatex};
 use comrak::arena_tree::NodeEdge;
 use comrak::nodes::NodeValue;
@@ -102,6 +104,29 @@ fn in_html(html: &str) -> (usize, usize) {
     (html.matches("<math").count() + unparsed, unparsed)
 }
 
+/// Whether formulas are counted as the scores count a document's: Markdown
+/// with one inline formula, one displayed and one that doesn't parse,
+/// converted to HTML with the CLI and counted (see [`in_html`]). Where
+/// they aren't, every document would score no formulas for that, not for
+/// what the app read in its PDF.
+fn counts_formulas(scratch: &Path) -> Result<(), String> {
+    let markdown = scratch.join("formulas.md");
+    std::fs::write(&markdown, "$x$ and $\\frac{1}$\n\n$$y$$\n").map_err(|e| e.to_string())?;
+    let (html, _) = convert(scratch, "html", &markdown)??;
+    let html = read(&html)?;
+    match in_html(&html) {
+        (3, 1) => Ok(()),
+        (formulas, unparsed) => {
+            let body = html.split_once("<body>").map_or(&*html, |(_, body)| body);
+            Err(format!(
+                "counted {formulas}, {unparsed} of them not parsing, where the HTML \
+                 of {} has 3, 1 of them not parsing:\n{body}",
+                markdown.display()
+            ))
+        }
+    }
+}
+
 /// `markdown`'s text, without its markup (`#`, list markers, table rules,
 /// emphasis), so that only what it says is scored as words: a newline
 /// between blocks and lines (pymupdf4llm's `<br>` among them), formulas
@@ -161,9 +186,15 @@ fn pymupdf4llm() -> bool {
     has
 }
 
-/// `doc`'s scores, its copy and PDF made under `scratch`. A conversion that
-/// fails is in them; scoring that can't be done is an error.
-fn score(doc: &Document, xelatex: &Path, scratch: &Path) -> Result<Scores, String> {
+/// `doc`'s scores, its copy and PDF made under `scratch`, and its Markdown
+/// kept in `markdowns` as `<dir>.md`. A conversion that fails is in them;
+/// scoring that can't be done is an error.
+fn score(
+    doc: &Document,
+    xelatex: &Path,
+    scratch: &Path,
+    markdowns: &Path,
+) -> Result<Scores, String> {
     let started = Instant::now();
     let mut scores = Scores {
         dir: doc.dir.clone(),
@@ -177,6 +208,8 @@ fn score(doc: &Document, xelatex: &Path, scratch: &Path) -> Result<Scores, Strin
     let html = match convert(work, "md", &pdf)? {
         Ok((markdown, _)) => {
             scores.converted = true;
+            let kept = markdowns.join(format!("{}.md", doc.dir));
+            std::fs::copy(&markdown, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
             let text = read(&markdown)?;
             scores.text_similarity = Some(bench::text::similarity(
                 &pdf_text(&pdf)?,
@@ -215,8 +248,12 @@ fn pdf_to_markdown_scores() {
     if let Err(why) = cli_converts(scratch.path()) {
         panic!("the CLI doesn't convert here, so nothing can be scored: {why}");
     }
+    if let Err(why) = counts_formulas(scratch.path()) {
+        panic!("formulas aren't counted, so every document would score none: {why}");
+    }
+    let markdowns = outputs("pdf-md");
     let (scores, unscored) = each_document(&manifest.document, |doc| {
-        score(doc, &xelatex, scratch.path())
+        score(doc, &xelatex, scratch.path(), &markdowns)
     });
     // Scores for some documents only would read as a different benchmark.
     assert!(
@@ -330,6 +367,15 @@ fn formulas_are_counted_in_the_apps_html() {
                 <pre><code class=\"language-rust\">&lt;math</code></pre>";
     assert_eq!(in_html(html), (3, 1));
     assert_eq!(in_html("<p>none</p>"), (0, 0));
+}
+
+/// The check the scores start with, run without the documents: in the
+/// Tests job too, so a change that breaks the count fails its own PR, not
+/// the next benchmark run.
+#[test]
+fn formulas_are_counted_in_the_clis_html_of_markdown() {
+    let scratch = tempfile::tempdir().unwrap();
+    counts_formulas(scratch.path()).unwrap();
 }
 
 #[test]

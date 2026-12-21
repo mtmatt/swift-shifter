@@ -199,8 +199,11 @@ jobs:
 
   # The whole cargo test suite (#108), beside the build, as TeX Live takes
   # a while to install. It installs the tools tests check output with:
-  # TeX Live's engines (#78), epubcheck (#79), pandoc, pdftotext and
-  # pymupdf4llm (#114). In CI, a test fails rather than skip without one.
+  # TeX Live's engines (#78), epubcheck (#79), pdftotext and pymupdf4llm
+  # (#114), and pandoc, which no conversion runs (#289): the LaTeX reader's
+  # tests compare its reading with pandoc's, and the LaTeX writer's read
+  # its output back with it. In CI, a test fails rather than skip without
+  # one.
   # Not tectonic: it downloads its bundle while the tests run, and TeX
   # Live's XeLaTeX compiles our LaTeX already. On the Ubuntu its tools are
   # known to install on, as `ubuntu-latest` moves to Ubuntu 26. apt's

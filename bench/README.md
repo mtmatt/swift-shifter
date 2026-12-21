@@ -35,12 +35,12 @@ Nothing goes in without a clear licence.
 
 ## Baseline
 
-`baseline/latex-typst.json` holds the LaTeX → Typst scores of today's
-route (pandoc), from the Benchmark workflow run it names: the scores the
-native LaTeX reader (#73) is to beat. They're the scorer's
-(`swift-shifter/tests/bench_latex_typst.rs`), less what depends on the
-machine (seconds), with each error's last line, and the run and commit
-they came from. `cargo test` checks that the baseline holds every
+`baseline/latex-typst.json` holds the LaTeX → Typst scores of pandoc's
+route, which `.tex` took until #286, from the Benchmark workflow run it
+names: the scores the native LaTeX reader (#73) is to beat. They're the
+scorer's (`swift-shifter/tests/bench_latex_typst.rs`), less what depends
+on the machine (seconds), with each error's last line, and the run and
+commit they came from. `cargo test` checks that the baseline holds every
 document and that its total is its documents' as the scorer totals them.
 
 Each run is compared with it. A total more than 0.01 below the
