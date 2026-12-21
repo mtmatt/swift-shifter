@@ -21,7 +21,9 @@ use ast::{Block, Document, Inline, List};
 /// Input formats the native readers handle (normalized extensions).
 pub const INPUTS: &[&str] = &["md", "txt", "html", "epub", "typst", "tex"];
 /// Output formats the native writers handle.
-pub const OUTPUTS: &[&str] = &["md", "txt", "html", "pdf", "typst", "epub", "tex"];
+pub const OUTPUTS: &[&str] = &[
+    "md", "txt", "html", "pdf", "typst", "epub", "tex", "rtf", "odt", "docx",
+];
 
 /// Something of the input a conversion left out of its output. The
 /// conversion still succeeds; this says what it lost.
@@ -236,9 +238,9 @@ fn convert_with(
     {
         match target {
             "typst" => copy_images_beside(&mut doc.blocks, &base_dir, out)?,
-            // Images are packaged into the book from `base_dir`, and
-            // `file://` links would only work on this computer.
-            "epub" => {}
+            // Images are packaged into the book or file from `base_dir`,
+            // and `file://` links would only work on this computer.
+            "epub" | "rtf" | "odt" | "docx" => {}
             _ => rebase_relative_urls(&mut doc.blocks, &base_dir),
         }
     }
@@ -321,6 +323,16 @@ fn convert_with(
                 }
             }
             epub
+        }
+        "rtf" | "odt" | "docx" => {
+            let write = match target {
+                "rtf" => write::rtf::write,
+                "odt" => write::odt::write,
+                _ => write::docx::write,
+            };
+            let (bytes, lost) = write(&doc, &base_dir)?;
+            warnings.extend(lost);
+            bytes
         }
         other => return Err(format!("The native converter can't write {other}")),
     };

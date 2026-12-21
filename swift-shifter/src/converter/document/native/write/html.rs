@@ -400,7 +400,7 @@ fn wrap(out: &mut String, tag: &str, inner: &str) {
 
 /// MathML for a TeX formula, annotated with the TeX so it round-trips. TeX
 /// the renderer can't parse is shown as code instead of an error box.
-fn math(tex: &str, display: DisplayMode) -> String {
+pub(crate) fn math(tex: &str, display: DisplayMode) -> String {
     let storage = Storage::new();
     let renderable = renderable_tex(tex);
     let mut events: Vec<_> = Parser::new(&renderable, &storage).collect();

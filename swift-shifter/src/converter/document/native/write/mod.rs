@@ -1,9 +1,12 @@
+pub mod docx;
 pub mod epub;
 pub mod html;
 pub mod latex;
 mod latex_math;
 pub mod markdown;
+pub mod odt;
 pub mod plain;
+pub mod rtf;
 pub mod typst;
 pub(crate) mod xhtml;
 
