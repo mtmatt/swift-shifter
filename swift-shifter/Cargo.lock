@@ -6382,6 +6382,7 @@ dependencies = [
 name = "swift-shifter"
 version = "2.0.0"
 dependencies = [
+ "arboard",
  "base64 0.22.1",
  "chrono",
  "clap",

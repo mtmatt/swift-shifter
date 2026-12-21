@@ -62,6 +62,11 @@ lol_html = "3.0.1"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSData"] }
 
+# Copies an AVIF as a file reference, which tauri's clipboard plugin (built
+# on arboard) can't write. Already built for the plugin: no new crates.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+arboard = { version = "3.6", default-features = false }
+
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
 bin-dir = "{ bin }{ binary-ext }"
