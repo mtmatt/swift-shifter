@@ -318,11 +318,20 @@ fn options_end(text: &str) -> Option<usize> {
     None
 }
 
-/// The value of `key` among a listing's `options`, `key=value` separated by
-/// commas outside groups and comments, a value's braces around all of it
-/// gone. A key is read without its comments; a value is TeX as written, for
-/// the parser to read its comments as it reads any.
+/// The value of `key` among a listing's `options` (see [`options`]), the
+/// first given.
 pub(super) fn option(options: &str, key: &str) -> Option<String> {
+    self::options(options)
+        .into_iter()
+        .find_map(|(name, value)| value.filter(|_| name == key))
+}
+
+/// `options`, a listing's or a box's, `key=value` separated by commas
+/// outside groups and comments, in order: each key, and its value if it's
+/// given one, its braces around all of it gone. A key is read without its
+/// comments, and its spaces at its ends; a value is TeX as written, for the
+/// parser to read its comments as it reads any.
+pub(super) fn options(options: &str) -> Vec<(String, Option<String>)> {
     let mut depth = 0_usize;
     let mut start = 0;
     let mut parts = Vec::new();
@@ -345,19 +354,22 @@ pub(super) fn option(options: &str, key: &str) -> Option<String> {
         }
     }
     parts.push(&options[start..]);
-    parts.into_iter().find_map(|part| {
-        let (name, value) = split_at_equals(part)?;
-        if without_comments(name).trim() != key {
-            return None;
-        }
-        let value = value.trim();
-        // Braces around all of it, not `{a}{b}`.
-        let unbraced = value
-            .strip_prefix('{')
-            .and_then(|inside| inside.strip_suffix('}'))
-            .filter(|inside| code_group_end(inside).is_none());
-        Some(unbraced.unwrap_or(value).to_string())
-    })
+    parts
+        .into_iter()
+        .map(|part| {
+            let Some((name, value)) = split_at_equals(part) else {
+                return (without_comments(part).trim().to_string(), None);
+            };
+            let value = value.trim();
+            // Braces around all of it, not `{a}{b}`.
+            let unbraced = value
+                .strip_prefix('{')
+                .and_then(|inside| inside.strip_suffix('}'))
+                .filter(|inside| code_group_end(inside).is_none());
+            let value = unbraced.unwrap_or(value).to_string();
+            (without_comments(name).trim().to_string(), Some(value))
+        })
+        .collect()
 }
 
 /// The language a listing's `options` say its code is in, as writers name

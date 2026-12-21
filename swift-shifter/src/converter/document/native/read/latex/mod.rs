@@ -5,6 +5,7 @@
 //! math's. Verbatim text is cut out before it's parsed (see [`verbatim`]).
 //! All `.tex` input is read here (see `graph::route_hop`).
 
+mod boxes;
 mod conditionals;
 mod delimiters;
 #[cfg(test)]
@@ -19,7 +20,9 @@ pub mod paths;
 mod round_trip;
 #[cfg(test)]
 mod text_loss;
+mod theorems;
 mod verbatim;
+mod words;
 
 use mitex_parser::CommandSpec;
 use mitex_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
@@ -36,9 +39,9 @@ use std::rc::Rc;
 
 /// The stack reading takes per level the parser and the reader recurse
 /// into, in a debug build, which takes more than a release one: 553 bytes
-/// for `{` and `\(`, 570 for `\begin`, 1114 for `^`, `_` and `'`, the
-/// costliest (see the test `stack_per_level_is_measured`). This is well
-/// over twice that.
+/// for `\(`, 714 for `{`, 953 for `^`, `_` and `'`, and 1530 for `\begin`,
+/// the costliest (see the test `stack_per_level_is_measured`). This is over
+/// twice that.
 const STACK_PER_LEVEL: usize = 4 << 10;
 
 /// The stack reading takes besides, a shallow document's.
@@ -52,11 +55,21 @@ const MAX_STACK: usize = 1 << 30;
 
 /// `source`, a document in `dir`, with the files it reads in (see
 /// [`inputs`]), as [`read`] reads it, and warnings of what of those wasn't
-/// read too.
+/// read too, and of a reading that holds next to none of their text (see
+/// [`words`]), whatever lost it.
 pub fn read_in(source: &str, dir: &std::path::Path) -> (Document, Vec<Warning>) {
     let inlined = inputs::inlined(source, dir);
     let (doc, mut warnings) = read(&inlined.source);
     warnings.extend(inlined.warnings());
+    if let Some((read, in_source)) = words::next_to_none_read(&inlined.source, &doc) {
+        warnings.push(Warning {
+            one: "document was read as next to none of its source's text",
+            many: "documents were read as next to none of their sources' text",
+            count: 1,
+            line: None,
+            detail: Some(format!("{read} letters of {in_source}")),
+        });
+    }
     (doc, warnings)
 }
 
@@ -201,12 +214,61 @@ fn read_parsed(source: &str) -> (Document, Vec<Warning>) {
             detail: None,
         });
     }
+    // Those a macro's call made, which aren't in the source as written:
+    // `inputs` read the others in, or said why it didn't.
+    let compact: String = without_comments(&source).split_whitespace().collect();
+    let by_macros: Vec<String> = std::mem::take(&mut reader.files_unread)
+        .into_iter()
+        .filter(|written| !compact.contains(&written.split_whitespace().collect::<String>()))
+        .collect();
+    let files = [
+        (
+            by_macros,
+            "file a macro's call reads in wasn't read",
+            "files macros' calls read in weren't read",
+        ),
+        (
+            std::mem::take(&mut reader.files_unfollowed),
+            "file read in by a command the reader doesn't follow wasn't read",
+            "files read in by commands the reader doesn't follow weren't read",
+        ),
+    ];
+    for (commands, one, many) in files {
+        if !commands.is_empty() {
+            warnings.push(Warning {
+                one,
+                many,
+                count: commands.len(),
+                line: None,
+                detail: inputs::listed(&commands),
+            });
+        }
+    }
     let mut doc = Document {
         meta: reader.meta,
         blocks: reader.blocks,
     };
     resolve_references(&mut doc, &reader.labels, &reader.note_labels);
     (doc, warnings)
+}
+
+/// `source` without its `%` comments, keeping escaped `\%` and `\\`.
+fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            '%' => {
+                chars.find(|c| matches!(c, '\n' | '\r'));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Prefix of a reference's link until every label is known (see
@@ -773,6 +835,32 @@ fn files_named(name: &str) -> Option<usize> {
     }
 }
 
+/// The commands reading a file in that the reader doesn't follow, which
+/// pandoc follows, or which read code, a PDF's pages or a picture: what they
+/// take, a file's name and options, a language or what to do, which show
+/// nothing, and which argument is the file's name.
+fn unfollowed(name: &str) -> Option<(Signature, usize)> {
+    let takes = |optional, required| Signature {
+        optional,
+        required,
+        ..Signature::default()
+    };
+    Some(match name {
+        "\\lstinputlisting" | "\\includepdf" | "\\includestandalone" => (takes(true, 1), 0),
+        "\\inputminted" => (takes(true, 2), 1),
+        "\\verbatiminput" | "\\VerbatimInput" | "\\BVerbatimInput" | "\\LVerbatimInput" => {
+            let starred = Signature {
+                star: true,
+                ..takes(true, 1)
+            };
+            (starred, 0)
+        }
+        "\\subfile" => (takes(false, 1), 0),
+        "\\InputIfFileExists" => (takes(false, 3), 0),
+        _ => return None,
+    })
+}
+
 /// What the labels of the notes `\\thanks` gives start with.
 const THANKS_LABEL: &str = "thanks-";
 
@@ -1089,6 +1177,25 @@ struct Reader {
     enumerations: Vec<i64>,
     /// The lists past [`MAX_LIST_NESTING`], read as their text.
     unlisted: usize,
+    /// The theorems `\newtheorem` defined, by their command's name
+    /// (`\problem`).
+    theorems: std::collections::HashMap<String, theorems::Theorem>,
+    /// The boxes `\newtcolorbox` defined, by their environment's name.
+    boxes: std::collections::HashMap<String, boxes::Definition>,
+    /// The counters that number theorems.
+    counters: theorems::Counters,
+    /// The commands reading a file in that the reader met, as written (see
+    /// [`inputs::written`]): those `inputs` didn't read in, which said so,
+    /// and those a macro's call made, which it couldn't see.
+    files_unread: Vec<String>,
+    /// The commands reading a file in that the reader doesn't follow (see
+    /// [`unfollowed`]), as written.
+    files_unfollowed: Vec<String>,
+    /// Whether a run-in head was read, a theorem's or a box's title, and
+    /// nothing shown since: LaTeX holds it for the text after it, so an
+    /// empty line after it, and after what shows nothing (`\label`), starts
+    /// no paragraph.
+    held: bool,
 }
 
 /// How deep lists nest, past which one is read as its items' text: as deep
@@ -1119,59 +1226,13 @@ impl Reader {
                     {
                         self.csname(&mut items, &mut at, end);
                     }
-                    SyntaxKind::ItemCmd if DEFINITIONS.contains(&command_name(&node).as_str()) => {
+                    SyntaxKind::ItemCmd if defines(&node) => {
                         let name = command_name(&node);
                         self.define(&name, &mut items, &mut at, &mut unbracketed);
                         self.non_space();
                     }
                     SyntaxKind::ItemCmd => {
-                        let name = command_name(&node);
-                        if name == "\\spacefactor" {
-                            self.spacefactor(&mut items, &mut at);
-                            continue;
-                        }
-                        if self.expand(&name) {
-                            continue;
-                        }
-                        if let Some(body) = self.macro_taking_arguments(&name) {
-                            self.expand_call(&body, &mut items, &mut at, &mut unbracketed);
-                            continue;
-                        }
-                        let signature = if name == self.verbatim_mark || name == self.listing_mark {
-                            Some(PLACEHOLDER)
-                        } else {
-                            self.read_signature(&name)
-                        };
-                        let args = match signature {
-                            Some(signature) => {
-                                let taken = take_arguments(
-                                    &mut items,
-                                    &mut at,
-                                    &mut unbracketed,
-                                    signature,
-                                );
-                                let mut args = taken.required;
-                                // The optional arguments that show.
-                                if matches!(
-                                    name.as_str(),
-                                    "\\cite"
-                                        | "\\hyperref"
-                                        | "\\footnote"
-                                        | "\\footnotemark"
-                                        | "\\footnotetext"
-                                ) {
-                                    args.extend(taken.optional);
-                                }
-                                args
-                            }
-                            None => unknown_groups(&name, &items, &mut at),
-                        };
-                        self.non_space();
-                        let letters = &name[1..];
-                        let control_word =
-                            !letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphabetic());
-                        self.skip_spaces = control_word && args.is_empty();
-                        self.command(&name, args);
+                        self.command_item(&node, &mut items, &mut at, &mut unbracketed);
                     }
                     // Begin and end name the environment, which is read for
                     // its content.
@@ -1182,38 +1243,7 @@ impl Reader {
                         self.non_space();
                         self.skip_spaces = true;
                     }
-                    SyntaxKind::ItemEnv => {
-                        let group = self.open_group();
-                        match environment_name(&node).as_str() {
-                            "itemize" => self.list(&node, ListKind::Itemize),
-                            "enumerate" => self.list(&node, ListKind::Enumerate),
-                            "description" => self.list(&node, ListKind::Description),
-                            "quote" | "quotation" | "verse" => self.quote(&node),
-                            "center" | "flushleft" | "flushright" => self.aligned(&node),
-                            "figure" | "figure*" | "table" | "table*" => self.float(&node),
-                            "tabular" | "longtable" => self.tabular(&node, false),
-                            "tabular*" | "tabularx" => self.tabular(&node, true),
-                            name @ ("math" | "displaymath") => {
-                                let mut inside = pieces(&node);
-                                inside.retain(|piece| {
-                                    !matches!(piece, Piece::Node(node)
-                                        if matches!(node.kind(), SyntaxKind::ItemBegin | SyntaxKind::ItemEnd))
-                                });
-                                self.math(&source_text(&inside), name == "displaymath");
-                            }
-                            name if MATH_ENVIRONMENTS.contains(&name.trim_end_matches('*')) => {
-                                self.math(&source_text(&[Piece::Node(node.clone())]), true);
-                            }
-                            // `\\begin{bfseries}` is a declaration too.
-                            name => {
-                                if let Some(declared) = declared(&format!("\\{name}"), group.font) {
-                                    self.set_font(declared);
-                                }
-                                self.flow(pieces(&node));
-                            }
-                        }
-                        self.close_group(group);
-                    }
+                    SyntaxKind::ItemEnv => self.environment(&node),
                     SyntaxKind::ItemFormula => self.formula(&node),
                     SyntaxKind::ItemCurly => {
                         let group = self.open_group();
@@ -1300,6 +1330,9 @@ impl Reader {
         }
         if let Some(level) = SECTIONS.iter().position(|section| *section == name) {
             return self.heading(level, args);
+        }
+        if self.theorems.contains_key(name) {
+            return self.theorem(name, args.into_iter().next());
         }
         if name == self.verbatim_mark {
             return self.verbatim(args);
@@ -1489,8 +1522,20 @@ impl Reader {
                     self.thanks(arg);
                 }
             }
-            // A file's name, where the file wasn't read in (see `inputs`).
-            _ if files_named(name).is_some() => {}
+            // A file's name, where the file wasn't read in (see `inputs`),
+            // which said so, but for one a macro's call names.
+            _ if files_named(name).is_some() => {
+                if self.expansion_depth > 0 {
+                    let written = self.written(name, &args);
+                    self.files_unread.push(written);
+                }
+            }
+            // A file's name, as one the reader doesn't read in.
+            _ if unfollowed(name).is_some() => {
+                let file = unfollowed(name).map_or(0, |(_, file)| file);
+                let written = self.written(name, args.get(file..=file).unwrap_or_default());
+                self.files_unfollowed.push(written);
+            }
             // No writer shows colors: the text, in a group of its own, and
             // a color declared shows nothing. The text isn't an argument
             // that keeps it inline: a display formula in it is one still.
@@ -1506,6 +1551,7 @@ impl Reader {
                 }
             }
             "\\setcounter" => self.set_counter(args),
+            "\\appendix" => self.counters.appendix(),
             // An item that isn't a list's own (see `gather`) is a space in
             // its text, and its groups' text follows.
             "\\item" => {
@@ -1541,6 +1587,13 @@ impl Reader {
         self.literal = outer;
     }
 
+    /// The command `name` given `args`, as a warning names it (see
+    /// [`inputs::written`]).
+    fn written(&self, name: &str, args: &[Vec<Piece>]) -> String {
+        let args: Vec<String> = args.iter().map(|arg| self.as_written(arg)).collect();
+        inputs::written(name, &args)
+    }
+
     /// What `pieces`, an argument that's no text, say (see
     /// [`literal_text`]), with what [`delimiters::mark`] marked in them as
     /// it was.
@@ -1556,11 +1609,17 @@ impl Reader {
         matches!(self.definitions.get(name), Some(None))
     }
 
-    /// What arguments `name` takes as it's read (see [`signature`]): none
-    /// it must, as an unknown command, if it's defined as the reader can't
-    /// expand.
+    /// What arguments `name` takes as it's read (see [`signature`]), a
+    /// theorem's note among them: none it must, as an unknown command, if
+    /// it's defined as the reader can't expand.
     fn read_signature(&self, name: &str) -> Option<Signature> {
-        signature(name).filter(|_| !self.defined_unexpandable(name))
+        let theorem = Signature {
+            optional: true,
+            ..Signature::default()
+        };
+        signature(name)
+            .or_else(|| self.theorems.contains_key(name).then_some(theorem))
+            .filter(|_| !self.defined_unexpandable(name))
     }
 
     /// `groups`, each in a group of its own (see [`Reader::font`]).
@@ -1606,7 +1665,8 @@ impl Reader {
     /// is what `\\edef` and `\\xdef` define, which would take the meanings of
     /// the commands in it as they were here. What the reader knows keeps its
     /// meaning: a `\\section` redefined in terms of the class's insides still
-    /// heads a section.
+    /// heads a section. A theorem's or a box's definition is read as
+    /// [`Reader::define_environment`] reads it.
     fn define(
         &mut self,
         command: &str,
@@ -1614,6 +1674,9 @@ impl Reader {
         at: &mut usize,
         unbracketed: &mut usize,
     ) {
+        if ENVIRONMENT_DEFINITIONS.contains(&command) {
+            return self.define_environment(command, items, at, unbracketed);
+        }
         let Some(definition) = take_definition(items, at, unbracketed, command) else {
             return;
         };
@@ -1996,7 +2059,8 @@ impl Reader {
     }
 
     /// Sets the counter of an `enumerate` the text is in to `args`' value.
-    /// That of one it isn't in does nothing: the next one starts over.
+    /// That of one it isn't in does nothing: the next one starts over. A
+    /// heading's and a theorem's are set for the theorems after it.
     fn set_counter(&mut self, args: Vec<Vec<Piece>>) {
         let [name, value] = &args[..] else {
             return;
@@ -2007,10 +2071,18 @@ impl Reader {
             }
             return;
         }
+        let name = source_text(name);
+        let name = name.trim();
         let depth = ENUMERATION_COUNTERS
             .iter()
-            .position(|counter| *counter == source_text(name).trim());
+            .position(|counter| *counter == name);
         let value = source_text(value).trim().parse();
+        // A heading's or a theorem's (see `theorems`).
+        if let Ok(value) = value
+            && self.counters.set(name, value)
+        {
+            return;
+        }
         if let (Some(counter), Ok(value)) =
             (depth.and_then(|d| self.enumerations.get_mut(d)), value)
         {
@@ -2116,6 +2188,419 @@ impl Reader {
             self.flow(pieces);
             self.end_paragraph();
         }
+    }
+
+    /// The arguments of the command `name` that show, of those `taken` (see
+    /// [`signature`]): its required ones, and the optional one of those
+    /// that show it, a theorem's note among them. A numbered heading steps
+    /// its counter here, which theorems may be numbered within. It's apart
+    /// from [`Reader::flow`], which each level of nesting recurses through,
+    /// to keep the stack that takes small (see [`STACK_PER_LEVEL`]).
+    fn shown_arguments(&mut self, name: &str, taken: Arguments) -> Vec<Vec<Piece>> {
+        let mut args = taken.required;
+        if matches!(
+            name,
+            "\\cite" | "\\hyperref" | "\\footnote" | "\\footnotemark" | "\\footnotetext"
+        ) || self.theorems.contains_key(name)
+        {
+            args.extend(taken.optional);
+        }
+        if !taken.starred
+            && let Some(level) = SECTIONS.iter().position(|section| *section == name)
+        {
+            self.counters.step(theorems::SECTION_COUNTERS[level]);
+        }
+        args
+    }
+
+    /// The command `node`, at `items[*at - 1]`, given what it takes after
+    /// it (see [`Reader::command`]), or the macro it calls expanded. It's
+    /// apart from [`Reader::flow`], as [`Reader::environment`] is.
+    fn command_item(
+        &mut self,
+        node: &SyntaxNode,
+        items: &mut [Piece],
+        at: &mut usize,
+        unbracketed: &mut usize,
+    ) {
+        let name = command_name(node);
+        if name == "\\spacefactor" {
+            return self.spacefactor(items, at);
+        }
+        if self.expand(&name) {
+            return;
+        }
+        if let Some(body) = self.macro_taking_arguments(&name) {
+            return self.expand_call(&body, items, at, unbracketed);
+        }
+        let signature = if name == self.verbatim_mark || name == self.listing_mark {
+            Some(PLACEHOLDER)
+        } else {
+            self.read_signature(&name)
+        };
+        let args = match signature {
+            Some(signature) => {
+                let taken = take_arguments(items, at, unbracketed, signature);
+                self.shown_arguments(&name, taken)
+            }
+            None => unknown_groups(&name, items, at),
+        };
+        self.non_space();
+        let letters = &name[1..];
+        let control_word = !letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphabetic());
+        self.skip_spaces = control_word && args.is_empty();
+        self.command(&name, args);
+    }
+
+    /// The environment `env`, in a group of its own: one the reader knows,
+    /// a box, a theorem, a heading (`\begin{chapter}{Title}`), or another,
+    /// read for its content. It's apart from [`Reader::flow`], which each
+    /// level of nesting recurses through, to keep the stack that takes
+    /// small (see [`STACK_PER_LEVEL`]).
+    fn environment(&mut self, env: &SyntaxNode) {
+        let group = self.open_group();
+        match environment_name(env).as_str() {
+            "itemize" => self.list(env, ListKind::Itemize),
+            "enumerate" => self.list(env, ListKind::Enumerate),
+            "description" => self.list(env, ListKind::Description),
+            "quote" | "quotation" | "verse" => self.quote(env),
+            "center" | "flushleft" | "flushright" => self.aligned(env),
+            "figure" | "figure*" | "table" | "table*" => self.float(env),
+            "tabular" | "longtable" => self.tabular(env, false),
+            "tabular*" | "tabularx" => self.tabular(env, true),
+            name @ ("math" | "displaymath") => {
+                let mut inside = pieces(env);
+                inside.retain(|piece| {
+                    !matches!(piece, Piece::Node(node)
+                        if matches!(node.kind(), SyntaxKind::ItemBegin | SyntaxKind::ItemEnd))
+                });
+                self.math(&source_text(&inside), name == "displaymath");
+            }
+            name if MATH_ENVIRONMENTS.contains(&name.trim_end_matches('*')) => {
+                self.math(&source_text(&[Piece::Node(env.clone())]), true);
+            }
+            name if name == "tcolorbox" || self.boxes.contains_key(name) => {
+                self.tcolorbox(env, name);
+            }
+            name => {
+                let command = format!("\\{name}");
+                if self.theorems.contains_key(&command) {
+                    self.theorem_environment(env, &command);
+                } else if SECTIONS.contains(&command.as_str()) {
+                    // LaTeX's `\begin{x}` runs `\x`.
+                    self.as_command(env, &command);
+                } else {
+                    // `\begin{bfseries}` is a declaration too.
+                    if let Some(declared) = declared(&command, group.font) {
+                        self.set_font(declared);
+                    }
+                    self.flow(pieces(env));
+                }
+            }
+        }
+        self.close_group(group);
+    }
+
+    /// `env`, an environment `\begin{x}` starts by running `command`, `\x`,
+    /// as LaTeX's `\begin` does: what's after its `\begin` is that
+    /// command's to take as its arguments (`\begin{chapter}{Title}`).
+    fn as_command(&mut self, env: &SyntaxNode, command: &str) {
+        let mut items = pieces(env);
+        if let Some(command) = command_piece(command)
+            && matches!(items.first(), Some(Piece::Node(node)) if node.kind() == SyntaxKind::ItemBegin)
+        {
+            items[0] = command;
+        }
+        self.flow(items);
+    }
+
+    /// Takes the definition at `items[*at..]` of a theorem (`\newtheorem`,
+    /// see [`theorems`]) or a box (`\newtcolorbox`, see [`boxes`]), which
+    /// shows nothing. Both hold to the document's end. A box defined again
+    /// is the new one, but a theorem, or a counter, isn't, as LaTeX refuses
+    /// to define them again.
+    fn define_environment(
+        &mut self,
+        command: &str,
+        items: &mut [Piece],
+        at: &mut usize,
+        unbracketed: &mut usize,
+    ) {
+        let optional = Signature {
+            optional: true,
+            ..Signature::default()
+        };
+        let one = Signature {
+            required: 1,
+            ..Signature::default()
+        };
+        if command == "\\newtheorem" {
+            // `\newtheorem{name}[shared]{Title}`, `\newtheorem{name}{Title}[within]`.
+            let named = take_arguments(items, at, unbracketed, Signature { star: true, ..one });
+            let titled = take_arguments(
+                items,
+                at,
+                unbracketed,
+                Signature {
+                    optional: true,
+                    ..one
+                },
+            );
+            let shared = titled.optional;
+            let own = !named.starred && shared.is_none();
+            let within = own
+                .then(|| take_arguments(items, at, unbracketed, optional).optional)
+                .flatten();
+            let (Some(name), Some(title)) = (named.required.first(), titled.required.first())
+            else {
+                return;
+            };
+            let name = source_text(name).trim().to_string();
+            let command = format!("\\{name}");
+            if self.theorems.contains_key(&command) || own && self.counters.has(&name) {
+                return;
+            }
+            let counter = if named.starred {
+                None
+            } else if let Some(shared) = shared {
+                let shared = source_text(&shared).trim().to_string();
+                self.counters.define(&shared, None);
+                Some(shared)
+            } else {
+                let within = within.map(|within| source_text(&within).trim().to_string());
+                self.counters.define(&name, within.as_deref());
+                Some(name)
+            };
+            let title = title.clone();
+            self.theorems
+                .insert(command, theorems::Theorem { title, counter });
+        } else {
+            // `\newtcolorbox[init options]{name}[count][default]{options}`.
+            let named = take_arguments(
+                items,
+                at,
+                unbracketed,
+                Signature {
+                    optional: true,
+                    ..one
+                },
+            );
+            let count = take_arguments(items, at, unbracketed, optional).optional;
+            let parameters = count
+                .and_then(|count| source_text(&count).trim().parse().ok())
+                .filter(|count| *count <= 9)
+                .unwrap_or(0);
+            let default = (parameters > 0)
+                .then(|| take_arguments(items, at, unbracketed, optional).optional)
+                .flatten()
+                .map(|default| source_text(&default));
+            let options = take_arguments(items, at, unbracketed, one).required;
+            if let (Some(name), Some(options)) = (named.required.first(), options.first()) {
+                let definition = boxes::Definition {
+                    parameters,
+                    default,
+                    options: source_text(options),
+                };
+                self.boxes
+                    .insert(source_text(name).trim().to_string(), definition);
+            }
+        }
+    }
+
+    /// The head of the theorem `name` is the command of (see [`theorems`]):
+    /// its title and next number, in bold, and its `note` in parentheses,
+    /// ending in a period, as amsthm sets it. It starts a paragraph, held
+    /// for the text after it (see [`Reader::held`]): its environment's, or
+    /// what's after its command alone, as `\problem CF 620 E` is written.
+    /// That text is set in the font around it, whatever the theorem's style.
+    fn theorem(&mut self, name: &str, note: Option<Vec<Piece>>) {
+        let Some(theorem) = self.theorems.get(name).cloned() else {
+            return;
+        };
+        self.end_paragraph();
+        let number = theorem.counter.map(|counter| {
+            self.counters.step(&counter);
+            self.counters.the(&counter)
+        });
+        let group = self.open_group();
+        let in_argument = std::mem::replace(&mut self.in_argument, true);
+        self.set_font(Font {
+            bold: true,
+            ..Font::default()
+        });
+        let title_source = source_text(&theorem.title);
+        let length: usize = theorem
+            .title
+            .iter()
+            .map(|piece| match piece {
+                Piece::Token(_, token) => token.len(),
+                Piece::Node(node) => usize::from(node.text_range().len()),
+            })
+            .sum();
+        let nesting = nesting_bound(&title_source);
+        if self.expansion_depth < MAX_EXPANSION_DEPTH
+            && length < self.expansion_left
+            && nesting <= self.nesting_left
+        {
+            self.expansion_left -= length + 1;
+            self.nesting_left -= nesting;
+            self.expansion_depth += 1;
+            self.flow(theorem.title);
+            self.expansion_depth -= 1;
+            self.nesting_left += nesting;
+        } else {
+            self.unexpanded += 1;
+        }
+        trim_end_whitespace(&mut self.inlines);
+        if let Some(number) = number {
+            let space = if self.inlines.is_empty() { "" } else { " " };
+            self.text(&format!("{space}{number}"));
+        }
+        self.in_argument = in_argument;
+        self.close_group(group);
+        if let Some(note) = note {
+            self.text(" (");
+            self.in_font(note, self.font());
+            self.text(")");
+        }
+        self.text(". ");
+        self.skip_spaces = true;
+        self.held = true;
+    }
+
+    /// The environment of the theorem `name` is the command of (see
+    /// [`Reader::theorem`]): its head, given its note, then its text, which
+    /// ends with it.
+    fn theorem_environment(&mut self, env: &SyntaxNode, name: &str) {
+        let mut items = pieces(env);
+        let (mut at, mut unbracketed) = (0, 0);
+        let mut note = None;
+        if matches!(items.first(), Some(Piece::Node(node)) if node.kind() == SyntaxKind::ItemBegin)
+        {
+            at = 1;
+            note = take_arguments(&mut items, &mut at, &mut unbracketed, ITEM).optional;
+        }
+        self.theorem(name, note);
+        self.flow(items.split_off(at));
+        self.end_paragraph();
+    }
+
+    /// A `tcolorbox`, or a box `\newtcolorbox` defined, `name` (see
+    /// [`boxes`]), its arguments put in its options: a quote of its text,
+    /// after its title in bold, a paragraph of its own or, attached, the
+    /// start of its first. Past [`MAX_LIST_NESTING`], it's read as its text.
+    fn tcolorbox(&mut self, env: &SyntaxNode, name: &str) {
+        let mut items = pieces(env);
+        let (mut at, mut unbracketed) = (0, 0);
+        if matches!(items.first(), Some(Piece::Node(node)) if node.kind() == SyntaxKind::ItemBegin)
+        {
+            at = 1;
+        }
+        let options = match self.boxes.get(name).cloned() {
+            Some(definition) => {
+                let optional = definition.default.is_some();
+                let signature = Signature {
+                    optional,
+                    required: definition.parameters.saturating_sub(usize::from(optional)),
+                    ..Signature::default()
+                };
+                let taken = take_arguments(&mut items, &mut at, &mut unbracketed, signature);
+                let first = definition.default.map(|default| {
+                    taken
+                        .optional
+                        .map_or(default, |optional| source_text(&optional))
+                });
+                let required = taken.required.iter().map(|arg| source_text(arg));
+                let args: Vec<String> = first.into_iter().chain(required).collect();
+                match boxes::substituted(&definition.options, &args, self.expansion_left) {
+                    Some(options) => {
+                        self.expansion_left = self.expansion_left.saturating_sub(options.len());
+                        Some(options)
+                    }
+                    None => {
+                        self.unexpanded += 1;
+                        None
+                    }
+                }
+            }
+            None => Some(
+                take_arguments(&mut items, &mut at, &mut unbracketed, ITEM)
+                    .optional
+                    .map(|options| source_text(&options))
+                    .unwrap_or_default(),
+            ),
+        };
+        self.end_paragraph();
+        let content = items.split_off(at);
+        if self.lists >= MAX_LIST_NESTING {
+            self.unlisted += 1;
+            return self.flow(content);
+        }
+        self.lists += 1;
+        let outer = std::mem::take(&mut self.blocks);
+        if let Some(title) = options.as_deref().and_then(boxes::title) {
+            self.box_title(title);
+        }
+        self.flow(content);
+        self.end_paragraph();
+        let blocks = std::mem::replace(&mut self.blocks, outer);
+        self.lists -= 1;
+        if !blocks.is_empty() {
+            self.blocks.push(Block::Quote(blocks));
+        }
+    }
+
+    /// A box's title, in bold: a paragraph of its own, or, attached, the
+    /// start of the paragraph after it, then what's set between them (a
+    /// space if nothing), held for its text (see [`Reader::held`]).
+    fn box_title(&mut self, title: boxes::Title) {
+        let group = self.open_group();
+        let in_argument = std::mem::replace(&mut self.in_argument, true);
+        self.set_font(Font {
+            bold: true,
+            ..Font::default()
+        });
+        self.flow_tex(&title.tex);
+        self.in_argument = in_argument;
+        self.close_group(group);
+        trim_end_whitespace(&mut self.inlines);
+        match title.attached {
+            Some(_) if self.inlines.is_empty() => {}
+            Some(between) => {
+                if between.trim().is_empty() {
+                    self.text(" ");
+                } else {
+                    self.flow_tex(&between);
+                }
+                self.skip_spaces = true;
+                self.held = true;
+            }
+            None => self.end_paragraph(),
+        }
+    }
+
+    /// `tex`, TeX as the source has it, but out of it (a listing's caption,
+    /// a box's title), parsed and read as the source is.
+    fn flow_tex(&mut self, tex: &str) {
+        if self.expansion_depth >= MAX_EXPANSION_DEPTH || tex.len() > self.expansion_left {
+            self.unexpanded += 1;
+            return;
+        }
+        let tex = formulas::separate_formulas(&formulas::close_scripts(tex));
+        let nesting = nesting_bound(&tex);
+        if nesting > self.nesting_left || tex.len() > self.expansion_left {
+            self.unexpanded += 1;
+            return;
+        }
+        self.expansion_left = self
+            .expansion_left
+            .saturating_sub(tex.len().saturating_add(CALL_COST));
+        let root = mitex_parser::parse_without_macro(&tex, CommandSpec::new(Default::default()));
+        self.nesting_left -= nesting;
+        self.expansion_depth += 1;
+        self.flow(pieces(&root));
+        self.expansion_depth -= 1;
+        self.nesting_left += nesting;
     }
 
     /// `\texttt`'s argument: code, if all it added is text, as the LaTeX
@@ -2684,16 +3169,17 @@ impl Reader {
                 continue;
             }
             let name = command_name(&node);
-            if DEFINITIONS.contains(&name.as_str()) {
+            if defines(&node) {
                 self.define(&name, &mut items, &mut at, &mut unbracketed);
             } else if name == "\\let" {
                 at = past_let(&items, at);
             } else if name == "\\documentclass" {
                 let class = take_arguments(&mut items, &mut at, &mut unbracketed, TABULAR).required;
                 let class = class.first().map(|class| self.as_written(class));
-                self.authors_add = class.is_some_and(|class| {
+                self.authors_add = class.as_ref().is_some_and(|class| {
                     AUTHORS_ADD.iter().any(|adding| class.starts_with(adding))
                 });
+                self.counters.chapters = class.is_some_and(|class| has_chapters(&class));
             } else if matches!(name.as_str(), "\\usepackage" | "\\RequirePackage") {
                 let packages =
                     take_arguments(&mut items, &mut at, &mut unbracketed, TABULAR).required;
@@ -3050,14 +3536,9 @@ impl Reader {
                     let caption = conditionals::keep_else(&caption, |command, after| {
                         listing_lengths.length(command, after)
                     });
-                    let caption = formulas::separate_formulas(&formulas::close_scripts(&caption));
-                    let root = mitex_parser::parse_without_macro(
-                        &caption,
-                        CommandSpec::new(Default::default()),
-                    );
                     // In a group of its own, as it was in its braces.
                     let group = self.open_group();
-                    self.flow(pieces(&root));
+                    self.flow_tex(&caption);
                     self.close_group(group);
                     self.end_paragraph();
                 }
@@ -3090,8 +3571,10 @@ impl Reader {
     }
 
     /// Where what's read goes: the runs of bold and emphasis at the end, or
-    /// new ones, as far as it's in them.
+    /// new ones, as far as it's in them. What goes there is shown, which a
+    /// run-in head was held for.
     fn run(&mut self) -> &mut Vec<Inline> {
+        self.held = false;
         let mut run = &mut self.inlines;
         if self.bold {
             if !matches!(run.last(), Some(Inline::Strong(_))) {
@@ -3129,11 +3612,12 @@ impl Reader {
         }
     }
 
-    /// The line breaks before text: a space, or a new paragraph.
+    /// The line breaks before text: a space, or a new paragraph, but not
+    /// after a run-in head with nothing shown since (see [`Reader::held`]).
     fn settle_breaks(&mut self) {
         let breaks = std::mem::take(&mut self.breaks);
         let skip_spaces = std::mem::take(&mut self.skip_spaces);
-        if breaks >= 2 && !self.in_argument {
+        if breaks >= 2 && !self.in_argument && !self.held {
             self.end_paragraph();
         } else if breaks > 0 && !skip_spaces {
             self.space();
@@ -3142,6 +3626,7 @@ impl Reader {
 
     fn end_paragraph(&mut self) {
         self.breaks = 0;
+        self.held = false;
         let inlines = trimmed(std::mem::take(&mut self.inlines));
         if !inlines.is_empty() {
             self.blocks.push(Block::Paragraph(inlines));
@@ -3298,6 +3783,28 @@ const DEFINITIONS: [&str; 8] = [
     "\\edef",
     "\\xdef",
 ];
+
+/// The commands that define environments the reader reads (see
+/// [`Reader::define_environment`]).
+const ENVIRONMENT_DEFINITIONS: [&str; 3] = ["\\newtheorem", "\\newtcolorbox", "\\renewtcolorbox"];
+
+/// Whether `command`, a command's node, defines a command or an environment
+/// (see [`Reader::define`]).
+fn defines(command: &SyntaxNode) -> bool {
+    let name = command_name(command);
+    DEFINITIONS.contains(&name.as_str()) || ENVIRONMENT_DEFINITIONS.contains(&name.as_str())
+}
+
+/// Whether the document class `class` has chapters, which its sections are
+/// numbered within (see [`theorems`]): LaTeX's `book` and `report`, and
+/// those named as theirs are (`scrbook`, `ctexrep`), and `memoir`. A class
+/// that has them otherwise has them once one is read.
+fn has_chapters(class: &str) -> bool {
+    class == "memoir"
+        || ["book", "report", "rep", "reprt"]
+            .iter()
+            .any(|kind| class.ends_with(kind))
+}
 
 /// How many tokens a `\def`'s arguments are looked for its group past: more
 /// than nine arguments and their delimiters take, and few enough that
@@ -3823,7 +4330,11 @@ fn layout(name: &str) -> Option<Signature> {
         | "\\pagestyle"
         | "\\thispagestyle"
         | "\\pagenumbering"
-        | "\\linespread" => takes(1),
+        | "\\linespread"
+        | "\\theoremstyle"
+        | "\\tcbuselibrary"
+        | "\\tcbset" => takes(1),
+        "\\newtheoremstyle" => takes(9),
         "\\fontsize" | "\\setlength" | "\\addtolength" | "\\addtocounter" => takes(2),
         "\\maketitle" | "\\tableofcontents" | "\\listoffigures" | "\\listoftables"
         | "\\newpage" | "\\clearpage" | "\\cleardoublepage" | "\\noindent" | "\\indent"
@@ -3831,7 +4342,7 @@ fn layout(name: &str) -> Option<Signature> {
         | "\\makeatletter" | "\\makeatother" | "\\selectfont" | "\\appendix" | "\\frontmatter"
         | "\\mainmatter" | "\\backmatter" | "\\raggedright" | "\\raggedleft" | "\\sloppy"
         | "\\tiny" | "\\scriptsize" | "\\footnotesize" | "\\small" | "\\normalsize" | "\\large"
-        | "\\Large" | "\\LARGE" | "\\huge" | "\\Huge" => takes(0),
+        | "\\Large" | "\\LARGE" | "\\huge" | "\\Huge" | "\\swapnumbers" => takes(0),
         _ => return None,
     })
 }
@@ -4003,7 +4514,7 @@ fn signature(name: &str) -> Option<Signature> {
             unstarred_optional: true,
             required: 1,
         }),
-        _ => None,
+        _ => unfollowed(name).map(|(signature, _)| signature),
     }
 }
 
@@ -4041,6 +4552,8 @@ fn level_headings(blocks: &mut [Block]) {
 
 /// The arguments a command was given (see [`take_arguments`]).
 struct Arguments {
+    /// Whether it's given a star, where it takes one.
+    starred: bool,
     /// What's in its `[…]`, if it's given one.
     optional: Option<Vec<Piece>>,
     required: Vec<Vec<Piece>>,
@@ -4050,10 +4563,10 @@ struct Arguments {
 /// and LaTeX take it: its required arguments each a group or a single
 /// token (a word's first letter), looked for past spaces (see
 /// [`past_spaces`]). A missing one, before an empty line or a group's end,
-/// ends the taking. Its star is taken but not given, as no command the
-/// reader knows shows it; LaTeX's `\@ifnextchar`, looking for it and the
-/// optional argument, takes the spaces before them even where they're not
-/// there.
+/// ends the taking. Its star is taken and said, but not given as an
+/// argument, as no command the reader knows shows it; LaTeX's
+/// `\@ifnextchar`, looking for it and the optional argument, takes the
+/// spaces before them even where they're not there.
 ///
 /// `unbracketed` is how long a tail of `items` is known to hold no `]`:
 /// an unclosed `[` scans it once, not again for every `[` before it.
@@ -4126,7 +4639,11 @@ fn take_arguments(
             }
         }
     }
-    Arguments { optional, required }
+    Arguments {
+        starred,
+        optional,
+        required,
+    }
 }
 
 /// Where what's after `items[from..]`'s spaces starts: past spaces, a
@@ -4368,6 +4885,30 @@ fn push_hoisted(out: &mut Vec<Inline>, inline: Inline) {
         Inline::Text(text) if text.is_empty() => {}
         Inline::Text(text) => push_text(out, &text),
         other => out.push(other),
+    }
+}
+
+/// `inlines` without the whitespace at their end, Unicode's too (`\,`'s),
+/// in runs of bold and emphasis too: a title's, set apart from what's after
+/// it as the reader sets it.
+fn trim_end_whitespace(inlines: &mut Vec<Inline>) {
+    while let Some(last) = inlines.last_mut() {
+        match last {
+            Inline::Text(text) => {
+                text.truncate(text.trim_end().len());
+                if !text.is_empty() {
+                    return;
+                }
+            }
+            Inline::Strong(run) | Inline::Emph(run) => {
+                trim_end_whitespace(run);
+                if !run.is_empty() {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        inlines.pop();
     }
 }
 
@@ -4792,6 +5333,27 @@ mod tests {
         for &(source, expected) in cases {
             assert_eq!(read(source).0.blocks, expected, "{source}");
         }
+    }
+
+    /// LaTeX's `\begin{chapter}` runs `\chapter`, which takes its title
+    /// from after it, as the book of #175 writes its chapters.
+    #[test]
+    fn heading_environments_are_headings() {
+        let link = Inline::Link {
+            url: "#title".to_string(),
+            title: None,
+            content: vec![text("[c]")],
+        };
+        assert_eq!(
+            read("\\begin{chapter}{Title}\\label{c}\nText \\ref{c}\n\\end{chapter}\n\\begin{section}[Short]{Sub}\\end{section}")
+                .0
+                .blocks,
+            [
+                heading(1, &[text("Title")]),
+                para(&[text("Text "), link]),
+                heading(2, &[text("Sub")]),
+            ]
+        );
     }
 
     /// `\verb` is inline code and the `verbatim` environment a code block,
@@ -8579,6 +9141,37 @@ mod tests {
         assert_eq!(nesting_bound("Ab 12 中文 é"), 0);
         // `{ } ^ ' _ \ ( … \ ) ，`
         assert_eq!(nesting_bound("{x}^'_\\(…\\)，"), 11);
+    }
+
+    #[test]
+    fn self_referential_theorem_title_terminates_cleanly() {
+        let (_, warnings) = read("\\newtheorem{a}{\\a}\\a");
+        assert!(
+            warnings.iter().any(|w| w.one.contains("unexpanded")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn top_level_commented_input_does_not_warn_as_macro() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, warnings) = read_in("A \\input{a%comment\nb} B", dir.path());
+        assert_eq!(
+            warnings.iter().map(Warning::message).collect::<Vec<_>>(),
+            ["1 file the document reads wasn't found: \\input{a%comment\nb}"]
+        );
+    }
+
+    #[test]
+    fn commented_input_does_not_suppress_macro_input_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let source =
+            "% \\input{chapters/one}\n\\newcommand{\\load}[1]{\\input{chapters/#1}}A \\load{one} B";
+        let (_, warnings) = read_in(source, dir.path());
+        assert_eq!(
+            warnings.iter().map(Warning::message).collect::<Vec<_>>(),
+            ["1 file a macro's call reads in wasn't read: \\input{chapters/one}"]
+        );
     }
 
     #[test]
