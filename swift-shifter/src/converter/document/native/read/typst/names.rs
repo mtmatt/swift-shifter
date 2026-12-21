@@ -17,6 +17,14 @@ use super::wrapper::{Preset, Wrapper, returned_call};
 use super::{MAX_NESTING, Places, Reader, unparenthesized};
 use crate::converter::document::native::typst as native_typst;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times the reader has read a value where it's placed on this
+    /// thread (see [`Reader::read_made`]), for tests to bound it without a
+    /// clock.
+    pub(super) static MADE_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How deep imports of imports are followed (see [`Reader::module`]).
 const MAX_IMPORT_DEPTH: usize = 8;
 /// The largest imported file read (see [`Reader::module`]).
@@ -45,21 +53,16 @@ pub(super) enum Name {
     /// One of a table's parts ([`TABLE_PARTS`]), made by a call: `toprule`
     /// after `#let toprule = table.hline(…)` is a line, and `hdr` after
     /// `#let hdr = table.header([A], [B])` a header of two cells. Its call
-    /// is read where it's placed, each time, as typst lays it out there, so
-    /// a part never placed shows, and warns of, nothing (#113). It's read
-    /// as it was made: in its file, its imports in that file's `dir`, its
-    /// code where that file's `places` say, and with the `names` bound
-    /// where it was made, whatever they're bound to by the time it's placed,
-    /// in an imported file its own, kept among the [`PartNames`] at index
-    /// `names` (see [`Reader::part_cells`]).
-    Part {
-        part: &'static str,
-        call: SyntaxNode,
-        dir: Option<PathBuf>,
-        file: Option<Rc<Path>>,
-        places: Places,
-        names: usize,
-    },
+    /// is read where it's placed, as it was made (see [`Made`]), so a part
+    /// never placed shows, and warns of, nothing (#113).
+    Part { part: &'static str, made: Rc<Made> },
+    /// A string bound by `#let` (`#let who = "World"`): its text where it's
+    /// placed, and a string wherever one is taken.
+    Str(Rc<str>),
+    /// Content bound by `#let`: `[…]`, or what a function of typst's own
+    /// that may show something makes (`emph[…]`, `image(…)`). It's read
+    /// where it's placed, as it was made (see [`Made`]).
+    Content(Rc<Made>),
     /// An imported file's names: `lib` after `#import "lib.typ"`.
     Module(Module),
     /// An array of values, for destructuring: `#let parts = (table.header,
@@ -121,10 +124,12 @@ impl Name {
                     None => Name::Opaque,
                 }
             }),
-            Name::Array { .. } | Name::Value => Name::Value,
+            // A string's methods (`who.len()`) are typst's own.
+            Name::Array { .. } | Name::Value | Name::Str(_) => Name::Value,
             Name::Unknown => Name::Unknown,
             Name::Wrapper(_)
             | Name::Part { .. }
+            | Name::Content(_)
             | Name::Opaque
             | Name::Defined(_)
             | Name::Preset(_)
@@ -133,17 +138,60 @@ impl Name {
     }
 }
 
+/// A value the reader reads where it's placed, each time, as typst lays it
+/// out there: a table's part (see [`Name::Part`]) or content (see
+/// [`Name::Content`]). It's read as it was made: in its file, its imports in
+/// that file's `dir`, its code where that file's `places` say, and with the
+/// `names` bound where it was made, whatever they're bound to by the time
+/// it's placed, in an imported file its own, kept among the [`KeptNames`]
+/// at index `names` (see [`Reader::read_made`]).
+pub(super) struct Made {
+    /// The code making it: a call, `[…]`, or a function (see
+    /// [`super::signature::Signature`]).
+    node: SyntaxNode,
+    dir: Option<PathBuf>,
+    file: Option<Rc<Path>>,
+    places: Places,
+    names: usize,
+}
+
+impl Made {
+    pub(super) fn node(&self) -> &SyntaxNode {
+        &self.node
+    }
+}
+
+/// Where the reader reads code: the folder its imports are in, its file,
+/// where its code is, and the names bound.
+#[derive(Clone)]
+pub(super) struct Context {
+    dir: Option<PathBuf>,
+    file: Option<Rc<Path>>,
+    places: Places,
+    names: Bound,
+}
+
+/// Where the wrappers and presets `#let` binds were made, keyed by each
+/// descendant node of their code (see [`Reader::give_as_made`]), for every
+/// file read.
+///
+/// Keying by `*const SyntaxNode` matches nodes visited later because
+/// `typst::syntax::SyntaxNode` is `Arc`-backed, so clones share child node
+/// addresses. Pointers cannot dangle because each map value holds an
+/// `Rc<Made>` owning the root `SyntaxNode` for the reader's lifetime.
+pub(super) type MadeAt = Rc<RefCell<HashMap<*const SyntaxNode, Rc<Made>>>>;
+
 /// The names bound at one point and what each stands for: a persistent map,
-/// so a table's part made there keeps them all, sharing what's unchanged
-/// with those bound after rather than copying them (see [`Name::Part`]).
+/// so a value made there keeps them all, sharing what's unchanged with
+/// those bound after rather than copying them (see [`Made`]).
 pub(super) type Bound = rpds::HashTrieMap<String, Name>;
 
-/// The names each table's part made beforehand keeps, by the index its
-/// [`Name::Part`] holds, for every file read (an imported one's parts too).
-/// Held here rather than in the parts, whose names hold parts in turn: so
-/// they make no chain, which dropping, as deep as it's long, would
-/// overflow the stack on.
-pub(super) type PartNames = Rc<RefCell<Vec<Bound>>>;
+/// The names each value made beforehand keeps (see [`Made`]), by the index
+/// it holds, for every file read (an imported one's values too). Held here
+/// rather than in the values, whose names hold values in turn: so they make
+/// no chain, which dropping, as deep as it's long, would overflow the
+/// stack on.
+pub(super) type KeptNames = Rc<RefCell<Vec<Bound>>>;
 
 /// The names bound by `#import` and `#let` so far, scoped as typst scopes
 /// them: those a content block binds are its own, so past it the names
@@ -162,7 +210,7 @@ impl Names {
         self.bound.get(name)
     }
 
-    fn insert(&mut self, name: String, value: Name) {
+    pub(super) fn insert(&mut self, name: String, value: Name) {
         let before = self.bound.get(&name).cloned();
         self.bound.insert_mut(name.clone(), value);
         if let Some(scope) = self.shadowed.last_mut() {
@@ -374,8 +422,9 @@ impl Reader {
             // It's read where it's imported, as deep as the import.
             nesting: self.nesting,
             modules: std::mem::take(&mut self.modules),
-            // Its parts are placed in the file importing it, too.
-            part_names: self.part_names.clone(),
+            // Its values are placed in the file importing it, too.
+            kept_names: self.kept_names.clone(),
+            made_at: self.made_at.clone(),
             unwrapping_left: self.unwrapping_left,
             grown_cells_left: self.grown_cells_left,
             ..Reader::default()
@@ -512,11 +561,13 @@ impl Reader {
     /// a function of the standard library (`table`) or a preset of one
     /// (`table.hline.with(…)`; see [`Wrapper::preset`]), a function the
     /// document makes (see [`Reader::returned`]), a part
-    /// made by a call (`table.hline(…)`), with the cells it's made with, an
+    /// made by a call (`table.hline(…)`), with the cells it's made with, a
+    /// string, content, an
     /// array or dictionary of such values, of no more than [`MAX_ARRAY`],
     /// what another of typst's functions makes (see [`Name::Value`]), or a
     /// name for any of them. Anything else is the document's own.
     fn value(&mut self, expr: Expr) -> Name {
+        let orig = expr;
         let mut presets = Vec::new();
         let mut expr = expr;
         while let Some((preset, target)) = preset_call(expr) {
@@ -524,10 +575,15 @@ impl Reader {
             expr = target;
         }
         let value = self.made(expr);
-        presets
+        let has_presets = !presets.is_empty();
+        let value = presets
             .into_iter()
             .rev()
-            .fold(value, |value, preset| Wrapper::preset(preset, value))
+            .fold(value, |value, preset| Wrapper::preset(preset, value));
+        if has_presets && matches!(value, Name::Wrapper(_) | Name::Preset(_)) {
+            self.give_as_made(orig);
+        }
+        value
     }
 
     /// What `expr`, no preset, makes (see [`Reader::value`]).
@@ -594,27 +650,158 @@ impl Reader {
             }
             Expr::Closure(closure) => self.returned(closure),
             call @ Expr::FuncCall(inner) => {
-                let Some(part) = self.table_part(call) else {
-                    return match self.resolve(inner.callee()) {
-                        Name::Function(_) | Name::Value => Name::Value,
-                        _ => Name::Opaque,
-                    };
-                };
-                // Read where it's placed, as it was made (see `Name::Part`).
-                let mut kept = self.part_names.borrow_mut();
-                kept.push(self.names.bound.clone());
-                Name::Part {
-                    part,
-                    call: call.to_untyped().clone(),
-                    dir: self.dir.clone(),
-                    file: self.file.clone(),
-                    places: self.skipped_places.clone(),
-                    names: kept.len() - 1,
+                if let Some(part) = self.table_part(call) {
+                    let made = self.made_here(call);
+                    return Name::Part { part, made };
+                }
+                match self.resolve(inner.callee()) {
+                    Name::Function(_) if self.is_content(call) => {
+                        Name::Content(self.made_here(call))
+                    }
+                    Name::Function(_) | Name::Value => Name::Value,
+                    _ => Name::Opaque,
                 }
             }
+            block @ Expr::ContentBlock(_) => Name::Content(self.made_here(block)),
+            Expr::Str(text) => Name::Str(text.get().as_str().into()),
             name @ (Expr::Ident(_) | Expr::FieldAccess(_)) => self.resolve(name),
             _ => Name::Opaque,
         }
+    }
+
+    /// `node`, made here, to be read where it's placed (see [`Made`]).
+    pub(super) fn made_here(&self, node: Expr) -> Rc<Made> {
+        let mut kept = self.kept_names.borrow_mut();
+        kept.push(self.names.bound.clone());
+        Rc::new(Made {
+            node: node.to_untyped().clone(),
+            dir: self.dir.clone(),
+            file: self.file.clone(),
+            places: self.skipped_places.clone(),
+            names: kept.len() - 1,
+        })
+    }
+
+    /// `read` the code making `made`, placed here, as it was made (see
+    /// [`Made`]). Each reading pays for that code out of what the reader
+    /// may spend unwrapping (see [`super::wrapper::MAX_UNWRAPPED`]), so
+    /// that values placing values twice, again and again, can't multiply
+    /// it, and is a level as deep as calls are read, so that a value
+    /// placing itself (`#let h = table.header(h)`) stops there: `None` past
+    /// either.
+    pub(super) fn read_made<T>(
+        &mut self,
+        made: &Made,
+        read: impl FnOnce(&mut Reader, Expr) -> T,
+    ) -> Option<T> {
+        if self.nesting >= MAX_NESTING {
+            return None;
+        }
+        let Some(left) = self.unwrapping_left.checked_sub(made.node.len()) else {
+            self.unwrapping_left = 0;
+            return None;
+        };
+        self.unwrapping_left = left;
+        #[cfg(test)]
+        MADE_READ.with(|n| n.set(n.get() + 1));
+        let expr = made.node.cast::<Expr>()?;
+        let here = self.enter(self.context_of(made));
+        // Its code is read where it was made, not in the wrapper whose own
+        // argument placed it (see `Reader::in_scope`).
+        let scope = self.scope.take();
+        let outside = self.outside.take();
+        self.nesting += 1;
+        let out = read(self, expr);
+        self.nesting -= 1;
+        self.outside = outside;
+        self.scope = scope;
+        self.enter(here);
+        Some(out)
+    }
+
+    /// Where `made` was made, to read its code in (see [`Context`]).
+    fn context_of(&self, made: &Made) -> Context {
+        Context {
+            dir: made.dir.clone(),
+            file: made.file.clone(),
+            places: made.places.clone(),
+            names: self.kept_names.borrow()[made.names].clone(),
+        }
+    }
+
+    /// Read code in `context` from now on: what's returned is where the
+    /// reader was, to enter again after.
+    fn enter(&mut self, context: Context) -> Context {
+        Context {
+            dir: std::mem::replace(&mut self.dir, context.dir),
+            file: std::mem::replace(&mut self.file, context.file),
+            places: std::mem::replace(&mut self.skipped_places, context.places),
+            names: self.names.replace(context.names),
+        }
+    }
+
+    /// Notes that `init`, the code defining a wrapper or a preset, gives
+    /// the function it calls arguments of its own that are read as they
+    /// were made (see [`Reader::in_scope`]).
+    ///
+    /// Indexes every descendant by its `*const SyntaxNode` address; because
+    /// `SyntaxNode` is `Arc`-backed, clones in `Wrapper`/`Preset` share the
+    /// same child addresses, and the `Rc<Made>` stored in `made_at` keeps
+    /// the root `SyntaxNode` alive for the reader's lifetime.
+    fn give_as_made(&self, init: Expr) {
+        // A name for one gives what that gives.
+        if init.to_untyped().children().len() == 0 {
+            return;
+        }
+        let made = self.made_here(init);
+        let mut made_at = self.made_at.borrow_mut();
+        let mut nodes: Vec<&SyntaxNode> = made.node.children().collect();
+        while let Some(node) = nodes.pop() {
+            made_at.insert(node as *const SyntaxNode, made.clone());
+            nodes.extend(node.children());
+        }
+    }
+
+    /// `read` the argument `expr`, given to a call, where it's written: as
+    /// it was made, if it's one a wrapper or a preset gives of its own (see
+    /// [`Reader::give_as_made`]), whatever the names it uses are bound to
+    /// where that's called (#122), and else where the reader was before it
+    /// read any such, as it's one their callers give.
+    pub(super) fn in_scope<T>(&mut self, expr: Expr, read: impl FnOnce(&mut Reader) -> T) -> T {
+        let found = {
+            let made_at = self.made_at.borrow();
+            if made_at.is_empty() {
+                None
+            } else {
+                made_at
+                    .get(&(expr.to_untyped() as *const SyntaxNode))
+                    .cloned()
+            }
+        };
+        let context = match (&found, &self.scope) {
+            (Some(found), Some(scope)) if Rc::ptr_eq(found, scope) => return read(self),
+            (Some(found), _) => self.context_of(found),
+            (None, Some(_)) => match self.outside.clone() {
+                Some(outside) => outside,
+                None => return read(self),
+            },
+            (None, None) => return read(self),
+        };
+        let scope = std::mem::replace(&mut self.scope, found);
+        let here = self.enter(context);
+        let next_outside = match (&scope, &self.scope) {
+            // Leaving where the reader began, which callers' arguments are
+            // read in, or coming back to it.
+            (None, _) => Some(here.clone()),
+            (_, None) => None,
+            _ => self.outside.clone(),
+        };
+        let prev_outside = std::mem::replace(&mut self.outside, next_outside);
+        let out = read(self);
+        self.outside = prev_outside;
+        self.enter(here);
+        self.scope = scope;
+        out
     }
 
     /// What the function `closure` stands for: a wrapper of a table, a grid
@@ -626,6 +813,7 @@ impl Reader {
         if let Some((call, styled)) = returned_call(closure.body()) {
             let calls = self.resolve(call.callee());
             if let Some(wrapper) = Wrapper::of(closure.to_untyped(), calls, styled) {
+                self.give_as_made(Expr::Closure(closure));
                 return wrapper;
             }
         }
@@ -693,12 +881,12 @@ fn name_path(expr: Expr) -> Option<String> {
 mod tests {
     use std::cell::Cell;
 
-    use super::super::table::PARTS_READ;
     use super::super::tests::{
-        TableText, para, paragraph_texts, strings, table_texts, tables_in, text,
+        TableText, para, paragraph_texts, strings, table_texts, tables_in, text, warned,
     };
     use super::super::wrapper::{MAX_UNWRAPPED, UNWRAPPED_PER_BYTE};
     use super::super::{read, read_in};
+    use super::MADE_READ;
     use crate::converter::document::native::ast::{Align, Block, Table};
     use crate::converter::document::native::write;
 
@@ -959,21 +1147,22 @@ mod tests {
                  #table(columns: 2, (toprule), [a], (table.hline()), [b])\n",
                 header(&[], &[&["a", "b"]]),
             ),
-            // The document's own functions make a cell each, the content
-            // they're given in it.
+            // The document's own functions make a cell each, of their
+            // bodies with the content they're given.
             (
                 "#let money(x) = [USD #x]\n#let yes() = text(green)[YES]\n\
                  #let pair(a, b) = [#a / #b]\n\
                  #table(columns: 3, [Apple], money(12), yes(), [k1], pair[x][y], [z])\n",
-                header(&[], &[&["Apple", "", ""], &["k1", "x y", "z"]]),
+                header(&[], &[&["Apple", "USD", "YES"], &["k1", "x / y", "z"]]),
             ),
-            // A cell's wrapper keeps its span, and a call to what the
-            // reader can't see given only values is a cell, given nothing
-            // a line.
+            // A cell's wrapper keeps its span, a function of the file's own
+            // shows its body (but the number, a value the reader doesn't
+            // show), and a call to what the reader can't see given only
+            // values is a cell, given nothing a line.
             (
                 "#import \"lib.typ\": sh, pct, mark\n\
                  #table(columns: 2, sh[Alpha][Beta], [a], pct(50), mark(), num(1.5), myline())\n",
-                header(&[], &[&["Alpha Beta", ""], &["a", ""], &["", ""]]),
+                header(&[], &[&["Alpha Beta", ""], &["a", "%"], &["x", ""]]),
             ),
         ];
         for (source, expected) in cases {
@@ -1200,7 +1389,7 @@ mod tests {
         source.push_str("#table(columns: 1, c30)\n");
         read(&source);
         let budget = MAX_UNWRAPPED.max(source.len() * UNWRAPPED_PER_BYTE);
-        let read = PARTS_READ.with(Cell::get);
+        let read = MADE_READ.with(Cell::get);
         assert!(read <= budget / "table.cell[x]".len(), "{read}");
     }
 
@@ -1303,5 +1492,132 @@ mod tests {
             ),
             [(Vec::new(), vec![strings(&["", "x"]), strings(&["", "y"])])]
         );
+    }
+
+    /// A string or content bound with `let` shows where it's placed, as its
+    /// text or as it was made (#107): in markup, given to a call, in a
+    /// table, and in the document's title, with names scoped as typst
+    /// scopes them.
+    #[test]
+    fn strings_and_content_bound_with_let_show_where_placed() {
+        assert_eq!(
+            paragraph_texts(&read("#let who = \"World\"\nHello #who.\n")),
+            ["Hello World."]
+        );
+        let doc = read(
+            "#let who = \"World\"\n#let title = [The *Title*]\n#let home = \"https://e.org\"\n\
+             #set document(title: title, author: who)\n\
+             #strong(who) #text(red, who) #link(home)[Home] #link(\"https://x.org\", who)\n\n\
+             #title\n\n\
+             #[#let who = \"Inner\"; #who] #who *#let who = \"Bold\"; #who* #who\n\n\
+             #let d = (name: \"Ann\")\n#let e = emph[Em]\n#d.name #e #raw(who)\n",
+        );
+        assert_eq!(doc.meta.title.as_deref(), Some("The Title"));
+        assert_eq!(doc.meta.authors, ["World"]);
+        let md = write::markdown::write(&doc);
+        for expected in [
+            "**World** World [Home](https://e.org) [World](https://x.org)",
+            "The **Title**",
+            "Inner World **Bold** Bold",
+            "Ann *Em* `Bold`",
+        ] {
+            assert!(md.contains(expected), "{expected} in {md}");
+        }
+        // Content's blocks stay blocks, and a table shows its cells.
+        let doc = read("#let body = [Intro\n\n- a\n- b]\n#body\n#table(columns: 1, body)\n");
+        assert!(matches!(&doc.blocks[1], Block::List(l) if l.items.len() == 2));
+        assert_eq!(
+            table_texts("#let who = \"W\"\n#table(columns: 1, who)\n"),
+            [(Vec::new(), vec![strings(&["W"])])]
+        );
+        // Taken for a string where one goes: a setting given before content.
+        assert_eq!(
+            paragraph_texts(&read("#let c = \"#f00\"\n#badge(c)[hot]\n")),
+            ["hot"]
+        );
+        // What typst makes that shows nothing still shows nothing.
+        assert_eq!(
+            paragraph_texts(&read(
+                "#let c = rgb(\"#f00\")\n#let s = state(\"x\")\n#c #s Text\n"
+            )),
+            ["Text"]
+        );
+    }
+
+    /// Content is read where it's placed, each time, with the names bound
+    /// where it was made, in its own file; code in it counts where it's
+    /// placed, as a table part's does.
+    #[test]
+    fn content_bound_with_let_keeps_the_names_it_was_made_with() {
+        let notes = |doc: crate::converter::document::native::ast::Document| {
+            doc.blocks
+                .iter()
+                .filter(|block| matches!(block, Block::FootnoteDefinition { .. }))
+                .count()
+        };
+        let made = "#let note = footnote\n#let c = [a#note[N]]\n#let note = text\n";
+        assert_eq!(notes(read(&format!("{made}Text.\n"))), 0);
+        assert_eq!(notes(read(&format!("{made}#c #c\n"))), 2);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.typ"),
+            "#let n = footnote\n#let c = [a#n[N]]\n#let who = \"Ann\"\n",
+        )
+        .unwrap();
+        let doc = read_in("#import \"lib.typ\": c, who\n#c #who\n", dir.path());
+        assert_eq!(paragraph_texts(&doc), ["a Ann"]);
+        assert_eq!(notes(doc), 1);
+        let unplaced = "#let c = [#if true [A]]\n";
+        assert!(warned(&format!("{unplaced}Text\n")).is_empty());
+        assert_eq!(
+            warned(&format!("{unplaced}#c #c\n")),
+            ["1 Typst condition wasn't evaluated at line 1"]
+        );
+    }
+
+    /// Content placing the content bound before it twice, again and again,
+    /// would be read 2^31 times: what the reader may spend unwrapping
+    /// bounds it. A chain placing the one before nests no deeper than the
+    /// reader reads.
+    #[test]
+    fn content_placing_content_stays_bounded() {
+        let mut source = String::from("#let c0 = [x]\n");
+        for n in 1..=30 {
+            source.push_str(&format!("#let c{n} = [#c{0} #c{0}]\n", n - 1));
+        }
+        source.push_str("#c30\n");
+        read(&source);
+        let budget = MAX_UNWRAPPED.max(source.len() * UNWRAPPED_PER_BYTE);
+        let read = MADE_READ.with(Cell::get);
+        assert!(read <= budget / "[x]".len(), "{read}");
+        let chain = format!("#let c = [x]\n{}#c\n", "#let c = [#c]\n".repeat(20_000));
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || super::super::read(&chain))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn wrappers_and_presets_in_dict_and_array_keep_definition_scope() {
+        let notes = |doc: crate::converter::document::native::ast::Document| {
+            doc.blocks
+                .iter()
+                .filter(|block| matches!(block, Block::FootnoteDefinition { .. }))
+                .count()
+        };
+        let from_dict = "\
+            #let note = footnote\n\
+            #let d = (cell: table.cell.with(note[Kept]))\n\
+            #let note = text\n\
+            #table(columns: 1, d.cell())\n";
+        assert_eq!(notes(read(from_dict)), 1);
+        let from_array = "\
+            #let note = footnote\n\
+            #let (c,) = (table.cell.with(note[Kept]),)\n\
+            #let note = text\n\
+            #table(columns: 1, c())\n";
+        assert_eq!(notes(read(from_array)), 1);
     }
 }
