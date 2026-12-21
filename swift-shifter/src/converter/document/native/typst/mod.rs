@@ -180,6 +180,7 @@ mod tests {
             r"x \xrightarrow{f} y \xleftarrow{g} z",
             r"\underbrace{a + b}_{n} \overbrace{c + d}^{m} \stackrel{def}{=}",
             r"a \bmod b \pmod{n} \gcd(a, b)",
+            r"a \equiv b \mod{n} \quad a \mod b \quad a \equiv b \pod{n} \quad a \equiv b \pmod n",
             r"\ldots \cdots \vdots \ddots \quad \qquad \, \; \! \ ",
             r"x^{2} y_{i} z_{i}^{2} e^{i\pi} a'' f^{(n)}",
             r"\not\in \not= \nleq \ngeq",
@@ -191,6 +192,34 @@ mod tests {
             // Symbols typst renamed since mitex 0.2.4 (see math::RENAMES).
             r"\partial \langle x \rangle \oplus \ominus \otimes \odot \circledast \circleddash \bigoplus \bigotimes \bigodot",
             r"\cap \bigcap \Cap \sqcap \hbar \mho \dashleftarrow \dashrightarrow \llbracket \rrbracket \circledcirc",
+            // Environments mitex doesn't know (see math::known_environment).
+            r"\begin{gather*} a = b \\ c = d \end{gather*}",
+            r"\begin{multline} a + b \\ + c \end{multline} \begin{multline*} a \\ b \end{multline*}",
+            r"\begin{alignat}{2} a &= b & c &= d \end{alignat} \begin{alignat*}{2} a &= b \end{alignat*}",
+            r"\begin{flalign} a &= b \end{flalign} \begin{flalign*} a &= b \end{flalign*}",
+            r"\begin{eqnarray} x &=& 1 + 2 \\ y &<& \frac{1}{2} \end{eqnarray}",
+            r"\begin{eqnarray*} x \end{eqnarray*} \begin{eqnarray} \end{eqnarray}",
+            r"\begin{dcases} 1 & x > 0 \\ 0 & \text{otherwise} \end{dcases}",
+            r"\begin{matrix*}[r] -1 & 2 \end{matrix*} \begin{pmatrix*}[l] a \\ bb \end{pmatrix*} \begin{bmatrix*} a \end{bmatrix*}",
+            r"\begin{Bmatrix*}[c] a \end{Bmatrix*} \begin{vmatrix*} a \end{vmatrix*} \begin{Vmatrix*}[r] a \end{Vmatrix*}",
+            // Commands mitex doesn't know (see math::MACROS).
+            r"\iddots \iiiint \euro \varspadesuit \varheartsuit \vardiamondsuit \varclubsuit \lmoustache \rmoustache",
+            r"\Bbbk \hdots \textbullet \textdollar \shortmid \nshortmid \shortparallel \nshortparallel \nsubseteqq \nsupseteqq \ointop \idotsint",
+            r"\mbox{if } \textsl{s} \textsc{Caps} \mathbfit{x}",
+            r"\begin{aligned} a &= b \\ \intertext{so} c &= d \\ \shortintertext{and} e &= f \end{aligned}",
+            r"\widebar{x} \utilde{x} \overparen{AB} \underparen{AB} \underleftarrow{AB} \underrightarrow{AB} \underleftrightarrow{AB} \overunderset{a}{b}{=}",
+            r"\cancelto{0}{x} \fcolorbox{red}{yellow}{x}",
+            r"\varinjlim_i A_i \varprojlim_i A_i \varliminf_n a_n \varlimsup_n a_n",
+            r"\abs{\frac{a}{b}} \norm{x}_2",
+            r"\smash{x} \shoveleft{a} \shoveright{b} \sqrt[\leftroot{2}\uproot{2}n]{x} a \hfill b \hfil c \strut \allowbreak \sum\displaylimits_i x",
+            r"\upalpha \upvarepsilon \upmu \uppi \upomega \Upgamma \Updelta \Upomega",
+            // Fixed in our copy of the scope.
+            r"\bra{\psi} \ket{\phi} \braket{\psi|\phi} \Bra{x} \Ket{y} \Braket{z} \xcancel{z}",
+            r"\textcolor{red!50}{x} \textcolor{blue!50!black}{x} \textcolor{lime}{x} \textcolor{violet}{x} \color{red!x} y",
+            r"\begin{array}{lcr} aaa & b & c \\ 1 & 2222 & 3333 \end{array}",
+            r"\argmax_x f(x) = \argmin_y g(y)",
+            // Escapes mitex writes as symbols' names (see math::ESCAPED).
+            r"\text{\$5, \& and \#1} + \$ + \# + \& + \textdollar",
         ];
         let failures: Vec<String> = formulas
             .iter()
@@ -277,6 +306,33 @@ mod tests {
 #let primed-sub = eval({primed_sub:?}, mode: "math", scope: mitex-scope).body
 #assert(primed-sub.at("tr", default: none) != none, message: "the prime beside `_a` is lost")
 #assert(primed-sub.at("br", default: none) != none, message: "`_a` beside the prime is lost")
+"#
+        );
+        if let Err(e) = compile_pdf(project(&source)) {
+            panic!("{converted}\n{}", e.message);
+        }
+    }
+
+    /// `eqnarray`'s columns are set right, centred and left: checked by
+    /// typst, from where markers at the end of each row's first column and
+    /// the start of its third are laid out.
+    #[test]
+    fn eqnarray_sets_its_columns_right_centred_and_left() {
+        let converted = tex_to_typst(
+            r"\begin{eqnarray*} x \alpha &=& \gamma 1 + 2 + 3 \\ yyy \beta &<& \delta 4 \end{eqnarray*}",
+        )
+        .unwrap();
+        let source = format!(
+            r#"#import "{VIRTUAL_DIR}/mitex/specs/mod.typ": mitex-scope
+#let m(name) = [#metadata(none)#label(name)]
+#let scope = mitex-scope + (alpha: m("first-1"), beta: m("first-2"), gamma: m("third-1"), delta: m("third-2"))
+#math.equation(block: true, eval({converted:?}, mode: "math", scope: scope))
+#context {{
+  let at(name) = locate(label(name)).position()
+  assert.eq(at("first-1").x, at("first-2").x, message: "the first column isn't set right")
+  assert.eq(at("third-1").x, at("third-2").x, message: "the third column isn't set left")
+  assert(at("first-1").y < at("first-2").y, message: "the rows are one")
+}}
 "#
         );
         if let Err(e) = compile_pdf(project(&source)) {

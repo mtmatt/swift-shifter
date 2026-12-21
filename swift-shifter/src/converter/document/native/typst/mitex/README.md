@@ -23,7 +23,17 @@ Local changes:
 - `sideset` is added: it sets the scripts of its first two arguments at
   the left and right corners of its third. `typst/math.rs` turns
   `\sideset` into it.
+- `eqnarray` is added: `aligned` with its three columns set right, centred
+  and left. `typst/math.rs` turns `eqnarray` and `eqnarray*` into it.
+- `\bra`, `\ket`, `\braket` and their capitalized forms use `chevron.l`
+  and `chevron.r`: typst 0.15 removed `angle.l` and `angle.r`.
+- `\argmax` and `\argmin` are operators (typst has no `argmax`).
+- `\xcancel` crosses its content out with two strokes, not one.
+- `array` sets each column as its letter says (`{lcr}`), not every column
+  as the first.
+- Colours include xcolor's `lime` and `violet`, and its mixes (`red!30`,
+  `red!30!blue`).
 
 When upgrading the `mitex` crate, re-copy `specs/` from the commit the new
 version was published from (see its `.cargo_vcs_info.json`) and reapply the
-import change.
+changes above.
