@@ -196,6 +196,12 @@ fn test_detect_output_formats_snapshot() {
                 "pdf", "md", "html", "txt", "typst", "tex", "rtf", "odt", "docx",
             ],
         ),
+        (
+            "/x.mobi",
+            &[
+                "epub", "pdf", "md", "html", "txt", "typst", "tex", "rtf", "odt", "docx",
+            ],
+        ),
         ("/x.pdf", &["epub", "html", "md"]),
     ];
     for (path, expected) in cases {
@@ -263,32 +269,42 @@ fn test_avif_is_an_output_only() {
     );
 }
 
-/// Regression for #133: MOBI went with Calibre. A `.mobi` file, or asking
-/// for MOBI, says so, and nothing routes to or from it.
+/// Regression for #133 and #135: MOBI output went with Calibre, and asking
+/// for it says so, but a `.mobi` file is read natively again and offers
+/// every document format.
 #[test]
-fn test_mobi_is_refused_with_why() {
-    use crate::converter::graph::{detect_with_chains, find_path};
-    let why = "MOBI isn't supported any more";
+fn test_mobi_is_read_but_not_written() {
+    use crate::converter::graph::{Hop, detect_with_chains, direct_targets, find_path, route_hop};
+    let why = "Converting to MOBI isn't supported any more";
     for err in [
-        crate::converter::detect_output_formats("/x.mobi").unwrap_err(),
-        detect_with_chains("/x.MOBI").unwrap_err(),
-        crate::converter::refuse_dropped("mobi", "pdf").unwrap_err(),
         crate::converter::refuse_dropped("epub", "mobi").unwrap_err(),
+        crate::converter::refuse_dropped("mobi", "mobi").unwrap_err(),
     ] {
         assert!(err.starts_with(why), "{err}");
     }
-    assert!(crate::converter::refuse_dropped("epub", "pdf").is_ok());
-    for (from, to) in [
-        ("pdf", "mobi"),
-        ("epub", "mobi"),
-        ("png", "mobi"),
-        ("mobi", "epub"),
-    ] {
-        assert!(find_path(from, to).is_none(), "{from} -> {to}");
+    assert!(crate::converter::refuse_dropped("mobi", "pdf").is_ok());
+    for from in ["pdf", "epub", "png", "md", "mobi"] {
+        assert!(find_path(from, "mobi").is_none(), "{from} -> mobi");
     }
     for e in crate::converter::graph::edges() {
-        assert!(e.from != "mobi" && e.to != "mobi", "{} -> {}", e.from, e.to);
+        assert!(e.to != "mobi", "{} -> {}", e.from, e.to);
     }
+    let mut direct = direct_targets("mobi");
+    direct.sort();
+    assert_eq!(
+        direct,
+        [
+            "docx", "epub", "html", "md", "odt", "pdf", "rtf", "tex", "txt", "typst"
+        ]
+    );
+    for to in &direct {
+        assert_eq!(
+            route_hop("mobi", to),
+            Some(Hop::DocumentNative),
+            "mobi->{to}"
+        );
+    }
+    assert_eq!(detect_with_chains("/x.MOBI").unwrap().direct.len(), 10);
     // Other unknown types keep their message.
     assert_eq!(
         crate::converter::detect_output_formats("/x.xyz").unwrap_err(),

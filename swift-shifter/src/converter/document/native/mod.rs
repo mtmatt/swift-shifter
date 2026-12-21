@@ -19,7 +19,7 @@ use crate::converter::document::utils::{output_path, target_to_ext};
 use ast::{Block, Document, Inline, List};
 
 /// Input formats the native readers handle (normalized extensions).
-pub const INPUTS: &[&str] = &["md", "txt", "html", "epub", "typst", "tex"];
+pub const INPUTS: &[&str] = &["md", "txt", "html", "epub", "mobi", "typst", "tex"];
 /// Output formats the native writers handle.
 pub const OUTPUTS: &[&str] = &[
     "md", "txt", "html", "pdf", "typst", "epub", "tex", "rtf", "odt", "docx",
@@ -171,12 +171,16 @@ fn convert_with(
         return Ok(Vec::new());
     }
 
-    // An EPUB is extracted to a temp folder its images are read from; it
-    // must outlive the writing.
+    // An EPUB or MOBI book is extracted to a temp folder its images are
+    // read from; it must outlive the writing.
     let mut book_dir = None;
     let mut doc = match from.as_str() {
-        "epub" => {
-            let book = read::epub::read(input)?;
+        "epub" | "mobi" => {
+            let book = if from == "epub" {
+                read::epub::read(input)?
+            } else {
+                read::mobi::read(input)?
+            };
             book_dir = Some(book.dir);
             book.doc
         }
