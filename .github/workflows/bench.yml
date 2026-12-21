@@ -39,12 +39,14 @@ jobs:
       # (pictures), fontawesome5, bbm and mathalfa (fonts-extra), ctex
       # (lang-chinese), and mathtext with Cyrillic fonts (lang-cyrillic).
       # The Tests job's have the app's build dependencies, as the test
-      # binary links it, pandoc, which the CLI takes `.tex` through, and
-      # xvfb, the display its app needs.
+      # binary links it, and xvfb, the display its app needs. Not their
+      # pandoc, which no conversion runs: only tests that compare with it
+      # do, and the benchmark runs none of them. Their cache is still keyed
+      # by all of them, as the Tests job keys it.
       - name: List the packages
         run: |
           echo "TESTS_APT_PACKAGES=$(xargs < .github/apt-packages/tests.txt)" >> "$GITHUB_ENV"
-          echo "APT_PACKAGES=$(cat .github/apt-packages/tests.txt .github/apt-packages/bench.txt | xargs)" >> "$GITHUB_ENV"
+          echo "APT_PACKAGES=$(cat .github/apt-packages/tests.txt .github/apt-packages/bench.txt | grep -vx pandoc | xargs)" >> "$GITHUB_ENV"
 
       - name: Key the Tests job's cache of apt's downloads
         id: apt-key
@@ -137,8 +139,9 @@ jobs:
         working-directory: swift-shifter
         run: xvfb-run -a cargo test --test 'bench_*' -- --include-ignored
 
-      # The scores, for later runs to compare against; none until the
-      # scorers write them.
+      # The scores, for later runs to compare against, and the Markdown the
+      # PDF scores are of (`pdf-md/`), to be read; none until the scorers
+      # write them.
       - name: Keep the scores
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

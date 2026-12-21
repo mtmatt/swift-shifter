@@ -2,7 +2,7 @@
 //! scorers keep of a run.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -44,6 +44,24 @@ fn in_order<T>(found: Mutex<Vec<(String, T)>>) -> Vec<T> {
     found.into_iter().map(|(_, it)| it).collect()
 }
 
+/// Where a run keeps what it leaves, `target/bench/`, which the benchmark
+/// workflow uploads.
+fn kept() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bench")
+}
+
+/// A folder to keep what a run's documents converted to, to be read beside
+/// its scores: `target/bench/<name>/`, emptied first, so that all in it is
+/// this run's.
+pub fn outputs(name: &str) -> PathBuf {
+    let dir = kept().join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// Keep a run's scores in `target/bench/<name>.json`, with the commit
 /// (CI's) and the date, for later runs to compare against, and write them
 /// to stdout, for the run's log. To stdout itself, not through `println!`,
@@ -55,7 +73,7 @@ pub fn keep_scores(name: &str, documents: &impl serde::Serialize, total: &impl s
         "documents": documents,
         "total": total,
     });
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bench");
+    let out = kept();
     std::fs::create_dir_all(&out).unwrap();
     let file = out.join(format!("{name}.json"));
     let json = serde_json::to_string_pretty(&results).unwrap();
