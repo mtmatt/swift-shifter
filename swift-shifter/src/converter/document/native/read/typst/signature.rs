@@ -6,18 +6,18 @@
 //! those before their first content, and those given by a name other than
 //! one for what they show (see [`SHOWN_NAMES`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use typst::foundations::{
     Array, CastInfo, Content, Decimal, Func, NativeParamInfo, Str, Symbol, Type, Value,
 };
 use typst::syntax::ast::{self, AstNode, Expr};
-use typst::syntax::{RootedPath, SyntaxNode};
+use typst::syntax::{RootedPath, SyntaxKind, SyntaxNode};
 
-use super::names::Name;
+use super::names::{Made, Name};
 use super::wrapper::Presets;
-use super::{Args, MAX_NESTING, Reader, unparenthesized};
+use super::{Args, Item, MAX_NESTING, Reader, Skipped, unparenthesized};
 use crate::converter::document::native::typst as native_typst;
 
 /// How deep the body of a function the document defines is read for what
@@ -75,6 +75,10 @@ pub(super) struct Signature {
     sink: Option<Sink>,
     /// Its named parameters, and what it shows of each.
     named: Vec<(String, Shows)>,
+    /// The function itself, where it was made, if its body is plain markup
+    /// (see [`splices`]): called, it shows that body, its parameters bound
+    /// to what they're given (see [`Reader::spliced`]).
+    body: Option<Rc<Made>>,
 }
 
 /// What a function the document defines shows of the positional arguments
@@ -157,6 +161,7 @@ impl Signature {
                 positional: Vec::new(),
                 sink: Some(Sink::All(self.shows_any())),
                 named,
+                body: None,
             };
         };
         let positional = self.positional.get(given..).unwrap_or_default().to_vec();
@@ -179,6 +184,7 @@ impl Signature {
             positional,
             sink,
             named,
+            body: None,
         }
     }
 }
@@ -308,7 +314,7 @@ impl Reader {
                 {
                     return Some(string);
                 }
-                let shown = matches!(expr, Expr::Str(_)) || self.is_content(expr);
+                let shown = self.is_string(expr) || self.is_content(expr);
                 if !shown {
                     self.skip_arg(expr);
                 }
@@ -341,7 +347,7 @@ impl Reader {
                 return None;
             }
             expr = Args::new(call.args()).positional().next()?;
-            if let Expr::Str(_) = expr {
+            if self.is_string(expr) {
                 return Some(expr);
             }
         }
@@ -357,22 +363,30 @@ impl Reader {
     /// show (see [`Reader::shown_by_name`]). Each comes with its name, if
     /// it's given by name.
     pub(super) fn custom_shown_args<'a>(
-        &self,
+        &mut self,
         args: &Args<'a>,
         signature: Option<&Signature>,
     ) -> Vec<(Option<&'a str>, Expr<'a>)> {
-        let first_content = args
-            .items
-            .iter()
-            .position(|&(name, expr)| name.is_none() && self.is_content(expr));
+        let first_content = args.items.iter().position(|&(name, expr)| {
+            name.is_none() && self.in_scope(expr, |reader| reader.is_content(expr))
+        });
         // How many it's given by position, unless some are spread from what
         // the reader can't tell, past which it can't tell their places.
         let count = args.spread.is_none().then(|| args.positional().count());
         let mut shown = Vec::new();
         let mut positional_index = 0;
         for (item_index, &(name, expr)) in args.items.iter().enumerate() {
-            let string = matches!(expr, Expr::Str(_));
-            let showable = string || self.is_content(expr);
+            let (string, content, by_name) = self.in_scope(expr, |reader| {
+                let string = reader.is_string(expr);
+                let content = reader.is_content(expr);
+                let by_name = signature
+                    .is_none()
+                    .then_some(name)
+                    .flatten()
+                    .is_some_and(|name| reader.shown_by_name(name, expr));
+                (string, content, by_name)
+            });
+            let showable = string || content;
             let shows = match (signature, name) {
                 (Some(signature), Some(name)) => signature.shows_named(name).admits(string),
                 (Some(signature), None) => {
@@ -385,7 +399,7 @@ impl Reader {
                     };
                     shows.admits(string)
                 }
-                (None, Some(name)) => self.shown_by_name(name, expr),
+                (None, Some(_)) => by_name,
                 (None, None) => !string || first_content.is_none_or(|first| item_index > first),
             };
             if name.is_none() {
@@ -405,14 +419,38 @@ impl Reader {
                 (None, None) => first_content.is_none_or(|first| item_index > first),
             };
             if content_place {
-                self.skip_arg(expr);
+                self.in_scope(expr, |reader| reader.skip_arg(expr));
             }
         }
         shown
     }
 
+    /// Whether the argument `expr` is a string: written out, or a name for
+    /// one bound by `#let` (see [`Name::Str`]).
+    pub(super) fn is_string(&self, expr: Expr) -> bool {
+        match expr {
+            Expr::Str(_) => true,
+            Expr::Ident(_) | Expr::FieldAccess(_) => matches!(self.resolve(expr), Name::Str(_)),
+            _ => false,
+        }
+    }
+
+    /// The text of the argument `expr`, if it's a string (see
+    /// [`Reader::is_string`]).
+    pub(super) fn string(&self, expr: Expr) -> Option<String> {
+        match expr {
+            Expr::Str(text) => Some(text.get().to_string()),
+            Expr::Ident(_) | Expr::FieldAccess(_) => match self.resolve(expr) {
+                Name::Str(text) => Some(text.to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether the argument `expr` may be content: `[…]`, raw text, an
-    /// equation, a symbol of typst's own, or a call to a function that may
+    /// equation, a symbol of typst's own, a name for content bound by `#let`
+    /// (see [`Name::Content`]), or a call to a function that may
     /// make content (one of typst's own whose result may be content or
     /// text, or any other but one returning a setting, [`Name::Setting`],
     /// or a method of a value typst makes, such as a color's
@@ -422,10 +460,11 @@ impl Reader {
             Expr::ContentBlock(_) | Expr::Raw(_) | Expr::Equation(_) => true,
             Expr::Parenthesized(inner) => self.is_content(inner.expr()),
             // A symbol of typst's own, which shows its text (`sym.arrow`).
-            Expr::Ident(_) | Expr::FieldAccess(_) => matches!(
-                self.resolve(expr),
-                Name::Function(path) if std_symbol_text(&path).is_some()
-            ),
+            Expr::Ident(_) | Expr::FieldAccess(_) => match self.resolve(expr) {
+                Name::Function(path) => std_symbol_text(&path).is_some(),
+                Name::Content(_) => true,
+                _ => false,
+            },
             Expr::FuncCall(call) => match self.resolve(call.callee()) {
                 // A name of typst's own that's no function is a method of
                 // one of its values (`black.lighten`).
@@ -449,7 +488,7 @@ impl Reader {
     /// thick())`, `badge(fill: theme.color("primary"))[hot]`).
     fn shown_by_name(&self, name: &str, expr: Expr) -> bool {
         if SHOWN_NAMES.contains(&name) {
-            return matches!(expr, Expr::Str(_)) || self.is_content(expr);
+            return self.is_string(expr) || self.is_content(expr);
         }
         let tells = match unparenthesized(expr) {
             Expr::FuncCall(call) => {
@@ -568,6 +607,7 @@ impl Reader {
             positional: Vec::new(),
             sink: None,
             named: Vec::new(),
+            body: splices(closure).then(|| self.made_here(Expr::Closure(closure))),
         };
         let mut locals = Locals::default();
         for param in closure.params().children() {
@@ -611,6 +651,93 @@ impl Reader {
             Name::Defined(Rc::new(signature))
         } else {
             Name::Setting
+        }
+    }
+
+    /// What a call given `args` to a function the document defines, of
+    /// `signature`, shows if the function's body is plain markup (see
+    /// [`splices`]): that body, read as it was made (see
+    /// [`Reader::read_made`]), its parameters bound to what they're given
+    /// as typst binds them (see [`Reader::given_value`]), and those given
+    /// nothing by name to their defaults. `None` where typst wouldn't bind
+    /// them (too many or too few given, or by a name it has no parameter
+    /// of) or the reader can't tell how it would (some spread from what it
+    /// can't tell): the call shows what [`Signature`] has it show.
+    pub(super) fn spliced(&mut self, signature: &Signature, args: &Args) -> Option<Item> {
+        let made = signature.body.clone()?;
+        let closure = made.node().cast::<ast::Closure>()?;
+        if args.spread.is_some() {
+            return None;
+        }
+        let mut positional = args.positional();
+        let mut given = Vec::new();
+        let mut defaults = Vec::new();
+        let mut names = Vec::new();
+        for param in closure.params().children() {
+            match param {
+                ast::Param::Pos(ast::Pattern::Normal(Expr::Ident(name))) => {
+                    given.push((name.as_str(), positional.next()?));
+                }
+                ast::Param::Named(named) => {
+                    let name = named.name().as_str();
+                    names.push(name);
+                    match args.named(name) {
+                        Some(expr) => given.push((name, expr)),
+                        None => defaults.push(named),
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let unknown_name = args
+            .items
+            .iter()
+            .any(|&(name, _)| name.is_some_and(|name| !names.contains(&name)));
+        if positional.next().is_some() || unknown_name {
+            return None;
+        }
+        // What each is given, read where it's written.
+        let given: Vec<(String, Name)> = given
+            .into_iter()
+            .map(|(name, expr)| {
+                let value = self.in_scope(expr, |reader| reader.given_value(expr));
+                (name.to_string(), value)
+            })
+            .collect();
+        self.read_made(&made, |reader, _| {
+            reader.names.open_scope();
+            for named in defaults {
+                let value = reader.given_value(named.expr());
+                reader
+                    .names
+                    .insert(named.name().as_str().to_string(), value);
+            }
+            for (name, value) in given {
+                reader.names.insert(name, value);
+            }
+            let item = reader.rules_scoped(|reader| reader.arg_item(closure.body()));
+            reader.names.close_scope();
+            item
+        })
+    }
+
+    /// What a parameter given `expr` is bound to, as `#let` binds a name
+    /// (see [`Name`]): a string, what a name stands for, and content for
+    /// what may show something (content, code the reader doesn't run, or a
+    /// number, which typst shows), read where it's placed as it was given
+    /// (see [`Name::Content`]). Anything else is a setting (`20pt`,
+    /// `rgb(…)`), which shows nothing.
+    fn given_value(&self, expr: Expr) -> Name {
+        match unparenthesized(expr) {
+            Expr::Str(text) => Name::Str(text.get().as_str().into()),
+            expr @ (Expr::Ident(_) | Expr::FieldAccess(_)) => self.resolve(expr),
+            expr @ (Expr::Int(_) | Expr::Float(_)) => Name::Content(self.made_here(expr)),
+            expr if self.is_content(expr)
+                || !matches!(Skipped::of(expr), None | Some(Skipped::Value)) =>
+            {
+                Name::Content(self.made_here(expr))
+            }
+            _ => Name::Value,
         }
     }
 
@@ -809,6 +936,84 @@ impl Reader {
             _ => given.iter().map(unknown).collect(),
         }
     }
+}
+
+/// Whether the body of the function `closure` is plain markup, which the
+/// reader can read where the function is called, its parameters bound to
+/// what they're given (see [`Reader::spliced`]): it runs no code the reader
+/// doesn't (a loop, a condition; see [`Skipped`]) and defines no function,
+/// and it uses each parameter, none destructured or an argument sink, only
+/// where what it's given shows as it is: placed in markup (`#body`), given
+/// to a call (`strong(body)`), or as the body itself. A body using one
+/// otherwise (`$body$`, `body.len()`, `(body)`) would lose what it's given
+/// there, so it's read as its [`Signature`] has it.
+fn splices(closure: ast::Closure) -> bool {
+    if !matches!(
+        unparenthesized(closure.body()),
+        Expr::ContentBlock(_)
+            | Expr::FuncCall(_)
+            | Expr::Ident(_)
+            | Expr::FieldAccess(_)
+            | Expr::Str(_)
+            | Expr::Raw(_)
+            | Expr::Equation(_)
+    ) {
+        return false;
+    }
+    let mut params = Vec::new();
+    for param in closure.params().children() {
+        match param {
+            ast::Param::Pos(ast::Pattern::Normal(Expr::Ident(name))) => params.push(name.as_str()),
+            ast::Param::Named(named) => params.push(named.name().as_str()),
+            ast::Param::Pos(_) | ast::Param::Spread(_) => return false,
+        }
+    }
+    let body = closure.body().to_untyped();
+    // Where a parameter shows what it's given as it is, and the names that
+    // use none: those arguments are given by (`title: title`), and fields.
+    let mut placed: HashSet<*const SyntaxNode> = HashSet::from([body as *const SyntaxNode]);
+    // Walked with a stack of its own, as deep as typst parses.
+    let mut nodes = vec![body];
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.children());
+        // Markup: in `[…]`, `*…*`, a heading, a list item and so on.
+        if node.kind() == SyntaxKind::Markup {
+            placed.extend(node.children().map(|child| child as *const SyntaxNode));
+        }
+        if let Some(named) = node.cast::<ast::Named>() {
+            placed.insert(named.name().to_untyped());
+        }
+        let Some(expr) = node.cast::<Expr>() else {
+            continue;
+        };
+        let plain = match expr {
+            Expr::Closure(_) => false,
+            Expr::Ident(ident) => {
+                !params.contains(&ident.as_str()) || placed.contains(&(node as *const SyntaxNode))
+            }
+            Expr::MathIdent(ident) => !params.contains(&ident.as_str()),
+            Expr::LetBinding(binding) => !binding
+                .kind()
+                .bindings()
+                .iter()
+                .any(|name| params.contains(&name.as_str())),
+            expr => matches!(Skipped::of(expr), None | Some(Skipped::Value)),
+        };
+        if !plain {
+            return false;
+        }
+        match expr {
+            Expr::FuncCall(call) => placed.extend(call.args().items().map(|arg| match arg {
+                ast::Arg::Named(named) => named.expr().to_untyped() as *const SyntaxNode,
+                arg => arg.to_untyped() as *const SyntaxNode,
+            })),
+            Expr::FieldAccess(access) => {
+                placed.insert(access.field().to_untyped());
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Whether the operator `op` compares or tests what it's given, showing
@@ -1066,10 +1271,14 @@ fn std_targets(func: &Func, given: &[Given]) -> Vec<Target> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use super::super::names::MADE_READ;
     use super::super::read;
     use super::super::tests::{
         assert_calls_show, one_table, paragraph_texts, strings, table_texts, text,
     };
+    use super::super::wrapper::{MAX_UNWRAPPED, UNWRAPPED_PER_BYTE};
     use crate::converter::document::native::ast::Block;
     use crate::converter::document::native::write;
 
@@ -1177,7 +1386,7 @@ mod tests {
              #let card(title: \"Untitled\", tint: \"red\", body) = \
              block(fill: rgb(tint))[#title: #body]\n",
             &[
-                ("#thm(\"Pythagoras\")[proof]", "Pythagoras proof"),
+                ("#thm(\"Pythagoras\")[proof]", "Theorem (Pythagoras). proof"),
                 (
                     "#entry(\"2020\", \"Engineer\", \"Acme\")[work]",
                     "2020 Engineer Acme work",
@@ -1185,7 +1394,7 @@ mod tests {
                 ("#badge(\"#f00\")[hot]", "hot"),
                 ("#tag(\"#0f0\")[green]", "green"),
                 ("#kind(\"warn\")[careful]", "careful"),
-                ("#card(title: \"T\", tint: \"blue\")[c]", "T c"),
+                ("#card(title: \"T\", tint: \"blue\")[c]", "T: c"),
             ],
         );
         // Given to typst's own functions, a string is shown where their
@@ -1233,7 +1442,7 @@ mod tests {
                 ("#tr([Hello], [你好])", "你好"),
                 (
                     "#exercise(solution: [42])[What is 6 times 7?]",
-                    "What is 6 times 7?",
+                    "Exercise. What is 6 times 7?",
                 ),
                 ("#card(sep: [SEP])[x]", "x"),
                 ("#rest([first])[others]", "others"),
@@ -1248,7 +1457,7 @@ mod tests {
             "#import \"@preview/pkg:0.1.0\": frame\n\
              #let card(title: none, body) = [#title: #body]\n\
              #let wrap(a, b) = frame(a, b)\n",
-            &[("#card(title: [T])[c]", "T c"), ("#wrap([A], [B])", "A B")],
+            &[("#card(title: [T])[c]", "T: c"), ("#wrap([A], [B])", "A B")],
         );
     }
 
@@ -1267,9 +1476,18 @@ mod tests {
                 ("#ft(\"Arial\")[sans]", "sans"),
                 ("#wt(\"bold\")[heavy]", "heavy"),
                 ("#ft2(\"Arial\")[again]", "again"),
-                ("#snippet(\"x = 1\", lang: \"python\")", "x = 1"),
             ],
         );
+        // Spliced into its body, the code is a block of the language given.
+        let doc = read(
+            "#let snippet(src, lang: \"txt\") = raw(src, lang: lang, block: true)\n\
+             #snippet(\"x = 1\", lang: \"python\") #snippet(\"y\")\n",
+        );
+        let code = |lang: &str, code: &str| Block::Code {
+            lang: Some(lang.into()),
+            code: code.into(),
+        };
+        assert_eq!(doc.blocks, [code("python", "x = 1"), code("txt", "y")]);
     }
 
     #[test]
@@ -1328,7 +1546,7 @@ mod tests {
                 ("#note(\"Ttl\")[Body]", "Ttl Body"),
                 ("#tip(title: \"Hint\")[Use]", "Hint Use"),
                 ("#tinted(\"red\")[Plain]", "Plain"),
-                ("#card([T2])[B2]", "T2 B2"),
+                ("#card([T2])[B2]", "T2: B2"),
             ],
         );
         // Typst finds the settings it may be given before a body by their
@@ -1449,5 +1667,163 @@ mod tests {
         let chain = vec!["body"; 3_000].join(" + ");
         let source = format!("#let many(body) = {{ {chain} }}\nText #many[kept].\n");
         assert_eq!(paragraphs_within(source, limit), ["Text kept."]);
+    }
+
+    /// A function whose body is plain markup shows that body where it's
+    /// called, what it's given in place of its parameters, as typst shows
+    /// it (#75): its own text and styling too, read with the names bound
+    /// where it was defined.
+    #[test]
+    fn plain_bodies_show_their_own_text_with_what_they_are_given() {
+        let md = write::markdown::write(&read(
+            "#let thm(body) = [*Theorem.* #body]\n#thm[Every x is x.]\n\n\
+             #let rowheader(name) = strong(name)\n#rowheader[Row]\n\n\
+             #let card(title: \"Untitled\", sep: [:], body) = block[#title#sep #body]\n\
+             #card[c] #card(title: [T], sep: [ /])[d]\n\n\
+             #let outer(x) = [(#thm(x))]\n#outer[Nested]\n\n\
+             #let titled(title: none, body) = card(title: title, sep: [ --], body)\n\
+             #titled(title: [Named])[e]\n",
+        ));
+        for expected in [
+            "**Theorem.** Every x is x.",
+            "**Row**",
+            "Untitled: c\n\nT / d",
+            "(**Theorem.** Nested)",
+            "Named – e",
+        ] {
+            assert!(md.contains(expected), "{expected:?} in {md}");
+        }
+        // Its names are those bound where it was defined; what it's given,
+        // those where it's called.
+        let doc = read(
+            "#let note = footnote\n#let ann(x) = [#x#note[N]]\n#let note = text\n\
+             #let x = [Lost]\n#ann[A] #ann(note[B])\n",
+        );
+        assert_eq!(paragraph_texts(&doc), ["A B"]);
+        let notes = doc
+            .blocks
+            .iter()
+            .filter(|block| matches!(block, Block::FootnoteDefinition { .. }))
+            .count();
+        assert_eq!(notes, 2);
+        // Typst numbers what it shows where it's called.
+        let md = write::markdown::write(&read(
+            "#set math.equation(numbering: \"(1)\")\n#let eq(x) = [$ y $ #x]\n#eq[A] #eq[B]\n",
+        ));
+        assert!(md.contains("\\tag*{(2)}"), "{md}");
+    }
+
+    /// A body that uses a parameter where what it's given wouldn't show as
+    /// it is, or runs code the reader doesn't, shows what it's given as its
+    /// signature has it, as does a call typst wouldn't bind.
+    #[test]
+    fn bodies_that_arent_plain_show_what_they_are_given() {
+        assert_calls_show(
+            "#let cond(k, body) = if k == \"w\" [Warning: #body] else [#body]\n\
+             #let looped(body) = [#for i in range(2) [#body]]\n\
+             #let mathy(body) = [Norm: $norm(body)$]\n#let field(body) = [Has #body.text]\n\
+             #let sunk(..args) = [Args: #args.pos().join()]\n#let pair(a, b) = [#a and #b]\n",
+            &[
+                ("#cond(\"w\")[careful]", "careful"),
+                ("#looped[twice]", "twice"),
+                ("#mathy[v]", "v"),
+                ("#field[x]", "x"),
+                ("#sunk[a][b]", "a b"),
+                ("#pair[one]", "one"),
+                ("#pair[one][two][three]", "one two"),
+                ("#pair(c: [x])[one][two]", "one two"),
+            ],
+        );
+    }
+
+    /// Bodies placing what they're given twice, each calling the one
+    /// before, would be read 2^31 times: what the reader may spend
+    /// unwrapping bounds it, each reading paying for the code it reads, the
+    /// shortest `[x]`. A chain of functions each calling the one before of
+    /// the same name, which typst stops at its call depth, nests no deeper
+    /// than the reader reads, on the stack conversions run on.
+    #[test]
+    fn plain_bodies_calling_each_other_stay_bounded() {
+        let mut source = String::from("#let f0(x) = [#x #x]\n");
+        for n in 1..=30 {
+            source.push_str(&format!("#let f{n}(x) = [#f{0}(x) #f{0}(x)]\n", n - 1));
+        }
+        source.push_str("#f30[x]\n");
+        assert_eq!(paragraph_texts(&read(&source)).len(), 1);
+        let budget = MAX_UNWRAPPED.max(source.len() * UNWRAPPED_PER_BYTE);
+        let read = MADE_READ.with(Cell::get);
+        assert!(read <= budget / "[x]".len(), "{read}");
+        let limit = std::time::Duration::from_secs(10);
+        for chain in [
+            "#let f(x) = [#x]\n#let f(x) = [#f(x)]\n".repeat(10_000),
+            "#let f(x) = [#x]\n".to_string() + &"#let f(x) = strong(f(x))\n".repeat(20_000),
+        ] {
+            paragraphs_within(format!("{chain}#f[deep]\n"), limit);
+        }
+        // Calls given calls, as deep as typst parses them.
+        let deep = format!(
+            "#let f(x) = [*F* #x]\n{}x{}\n",
+            "#f[".repeat(120),
+            "]".repeat(120)
+        );
+        assert_eq!(paragraphs_within(deep, limit).len(), 1);
+    }
+
+    #[test]
+    fn non_renderable_body_falls_back_to_signature() {
+        assert_calls_show(
+            "#let add(x) = [Prefix: #x] + [Suffix]\n\
+             #let arr(x) = ([Prefix: #x], [Suffix])\n\
+             #let dct(x) = (body: [#x])\n\
+             #let neg(x) = -x\n",
+            &[
+                ("#add[Hello]", "Hello"),
+                ("#arr[Hello]", "Hello"),
+                ("#dct[Hello]", "Hello"),
+                ("#neg[Hello]", "Hello"),
+            ],
+        );
+    }
+
+    #[test]
+    fn preset_args_evaluated_in_definition_scope() {
+        let source = "\
+            #import \"@preview/pkg:0.1.0\": *\n\
+            #let c = [Made]\n\
+            #let gc = unknown_fn.with(c)\n\
+            #let c = 123\n\
+            #let s = \"Saved\"\n\
+            #let gs = unknown_fn.with(s)\n\
+            #let s = 123\n\
+            #gc()\n\n\
+            #gs()\n\n\
+            #table(columns: 1, gc())\n";
+        let doc = read(source);
+        assert_eq!(paragraph_texts(&doc), ["Made", "Saved"]);
+        let cells: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Table(table) => Some(table.rows.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cells, [1]);
+    }
+
+    #[test]
+    fn spliced_set_rule_does_not_leak_enum_start() {
+        let doc = read("#let f() = set enum(start: 5)\n#f()\n+ First\n+ Second\n");
+        let start = doc.blocks.iter().find_map(|block| match block {
+            Block::List(list) => list.start,
+            _ => None,
+        });
+        assert_eq!(start, Some(1));
+    }
+
+    #[test]
+    fn spliced_parenthesized_string_arg_is_kept() {
+        let md = write::markdown::write(&read("#let f(x) = [*#x*]\n#f((\"World\"))\n"));
+        assert_eq!(md.trim(), "**World**");
     }
 }

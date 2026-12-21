@@ -5,7 +5,7 @@ use typst::syntax::ast::{self, AstNode, Expr};
 
 use super::names::Name;
 use super::wrapper::Presets;
-use super::{Args, MAX_NESTING, Reader, join_run, unparenthesized};
+use super::{Args, Reader, join_run, unparenthesized};
 use crate::converter::document::native::ast::{Align, Inline, Table};
 
 /// The parts of a table or grid, called as `table.header(…)` and so on.
@@ -18,14 +18,6 @@ pub(super) const MAX_COLUMNS: usize = 1000;
 /// short source (`columns: 99999999`, `rowspan: 99999999`, `#table(columns:
 /// 1000, [a])`, again and again) makes the reader build huge tables.
 pub(super) const MAX_GROWN_CELLS: usize = 1 << 20;
-
-#[cfg(test)]
-thread_local! {
-    /// How many times the reader has read a part where it's placed on this
-    /// thread (see [`Reader::part_cells`]), for tests to bound it without a
-    /// clock.
-    pub(super) static PARTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 /// What a table holds, in order (see [`Reader::table`]).
 enum Piece {
@@ -54,12 +46,13 @@ impl Reader {
         let mut pieces = Vec::new();
         for expr in args.positional() {
             let expr = unparenthesized(expr);
-            match self.table_part(expr) {
-                Some("header") => pieces.push(Piece::Header(self.section(expr, args))),
-                Some("footer") => pieces.push(Piece::Footer(self.section(expr, args))),
+            // Each is read where it's written (see `Reader::in_scope`).
+            self.in_scope(expr, |reader| match reader.table_part(expr) {
+                Some("header") => pieces.push(Piece::Header(reader.section(expr, args))),
+                Some("footer") => pieces.push(Piece::Footer(reader.section(expr, args))),
                 Some("hline" | "vline") => {}
-                _ => pieces.extend(self.cells(expr, args).into_iter().map(Piece::Cell)),
-            }
+                _ => pieces.extend(reader.cells(expr, args).into_iter().map(Piece::Cell)),
+            });
         }
         let columns = match args.named("columns") {
             // typst's default, `()`, is one column, as is one track size.
@@ -156,9 +149,11 @@ impl Reader {
         let mut cells = Vec::new();
         for expr in args.positional() {
             let expr = unparenthesized(expr);
-            if !matches!(self.table_part(expr), Some("hline" | "vline")) {
-                cells.extend(self.cells(expr, &args));
-            }
+            self.in_scope(expr, |reader| {
+                if !matches!(reader.table_part(expr), Some("hline" | "vline")) {
+                    cells.extend(reader.cells(expr, &args));
+                }
+            });
         }
         cells
     }
@@ -184,7 +179,9 @@ impl Reader {
                 let args = presets.give(&Args::new(call.args()));
                 let shown = self.custom_shown_args(&args, None);
                 if shown.iter().all(|&(name, _)| name.is_none())
-                    && shown.iter().any(|&(_, expr)| self.is_content(expr))
+                    && shown
+                        .iter()
+                        .any(|&(_, expr)| self.in_scope(expr, |reader| reader.is_content(expr)))
                 {
                     return shown
                         .into_iter()
@@ -206,57 +203,19 @@ impl Reader {
     }
 
     /// The cells of `part`, a table's header, footer or cell made beforehand
-    /// (see [`Name::Part`]), placed here: its call read here, in the file it
-    /// was made in and with the names bound where it was made; anything
-    /// else has none. Each reading pays for its call out of what
-    /// the reader may spend unwrapping (see
-    /// [`super::wrapper::MAX_UNWRAPPED`]), so that parts placing parts
-    /// twice, again and again, can't multiply it, and is a level as deep as
-    /// calls are read, so that a part placing itself (`#let h =
-    /// table.header(h)`) stops there.
+    /// (see [`Name::Part`]), placed here: its call read here, as it was made
+    /// (see [`Reader::read_made`]); anything else has none.
     fn part_cells(&mut self, part: Name) -> Vec<Cell> {
-        let Name::Part {
-            part,
-            call,
-            dir,
-            file,
-            places,
-            names,
-        } = part
-        else {
+        let Name::Part { part, made } = part else {
             return Vec::new();
         };
-        if self.nesting >= MAX_NESTING {
-            return Vec::new();
-        }
-        let Some(left) = self.unwrapping_left.checked_sub(call.len()) else {
-            self.unwrapping_left = 0;
-            return Vec::new();
-        };
-        self.unwrapping_left = left;
-        #[cfg(test)]
-        PARTS_READ.with(|n| n.set(n.get() + 1));
-        let Some(expr) = call.cast::<Expr>() else {
-            return Vec::new();
-        };
-        let dir_here = std::mem::replace(&mut self.dir, dir);
-        let file_here = std::mem::replace(&mut self.file, file);
-        let places_here = std::mem::replace(&mut self.skipped_places, places);
-        let kept = self.part_names.borrow()[names].clone();
-        let names_here = self.names.replace(kept);
-        self.nesting += 1;
-        let cells = match part {
-            "header" | "footer" => self.section(expr, &Args::default()),
-            "cell" => vec![self.cell(expr, &Args::default())],
+        let cells = self.read_made(&made, |reader, expr| match part {
+            "header" | "footer" => reader.section(expr, &Args::default()),
+            "cell" => vec![reader.cell(expr, &Args::default())],
             // A line.
             _ => Vec::new(),
-        };
-        self.nesting -= 1;
-        self.names.replace(names_here);
-        self.skipped_places = places_here;
-        self.file = file_here;
-        self.dir = dir_here;
-        cells
+        });
+        cells.unwrap_or_default()
     }
 
     /// The cell `expr`, among `given`, makes (see [`Reader::cells`]).

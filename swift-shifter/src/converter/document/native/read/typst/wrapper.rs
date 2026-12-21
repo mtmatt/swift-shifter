@@ -29,9 +29,9 @@ pub(super) const UNWRAPPED_PER_BYTE: usize = 32;
 /// defines (`#let numhead(..c) = table.header([\#], ..c)`; see
 /// [`Reader::returned`]) or a preset (`table.cell.with(colspan: 2)`).
 /// Called, it calls that with arguments of its own (see
-/// [`Wrapper::arguments`]), read with the names bound where it's called,
-/// not those it was made with: a name bound again in between means its
-/// new value there (#122).
+/// [`Wrapper::arguments`]): those it's given, read where it's called, and
+/// those it gives itself, read where it was made, whatever their names are
+/// bound to by then (see [`Reader::in_scope`], #122).
 pub(super) struct Wrapper {
     /// The function as it's written: a closure, or a call to `.with`.
     node: SyntaxNode,
@@ -757,6 +757,8 @@ pub(super) fn returned_call(body: Expr) -> Option<(ast::FuncCall, bool)> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{TableText, assert_calls_show, one_table, strings, table_texts};
+    use super::super::{read, read_in};
+    use crate::converter::document::native::ast::{Block, Document};
 
     #[test]
     fn wrappers_of_table_parts_keep_the_arguments_they_add() {
@@ -964,7 +966,7 @@ mod tests {
         assert_calls_show(
             definitions,
             &[
-                ("#g[hello]", "Ann hello"),
+                ("#g[hello]", "Ann: hello"),
                 ("#tip[body]", "Tip body"),
                 ("#quiet[again]", "Tip again"),
             ],
@@ -981,6 +983,58 @@ mod tests {
             "#import \"@preview/gentle-clues:1.3.1\": clue\n#let pass(..args) = clue(..args)\n",
             &[("#pass(title: \"Hint\", accent: \"red\")[body]", "Hint body")],
         );
+    }
+
+    /// The arguments a wrapper or a preset gives of its own are read with
+    /// the names bound where it was made, in its own file, as typst
+    /// evaluates them there; those its caller gives, with the caller's,
+    /// even where they reach a table part the wrapper calls (#122).
+    #[test]
+    fn wrappers_read_their_own_arguments_where_they_were_made() {
+        let notes = |doc: &Document| {
+            doc.blocks
+                .iter()
+                .filter(|block| matches!(block, Block::FootnoteDefinition { .. }))
+                .count()
+        };
+        for source in [
+            "#let note = footnote\n#let cell = table.cell.with(note[Kept])\n#let note = text\n\
+             #table(columns: 1, cell())\n",
+            "#let note = footnote\n#let tagged() = table.cell(note[Kept])\n#let note = text\n\
+             #table(columns: 1, tagged())\n",
+            "#let note = footnote\n#let th = table.header.with(note[Kept])\n#let note = text\n\
+             #table(columns: 1, th(), [x])\n",
+            "#let n = footnote\n#let f(body) = body\n#let g = f.with(n[Kept])\n\
+             #let n = text\n#g()\n",
+            // The caller's, through a part the wrapper calls, or another
+            // wrapper.
+            "#let note = text\n#let tbl(title) = table(columns: 2, table.header(title, note[B]))\n\
+             #let note = footnote\n#tbl(note[A])\n",
+            "#let note = text\n#let row(a) = table.cell(a)\n#let wrap(a) = row(a)\n\
+             #let note = footnote\n#table(columns: 1, wrap(note[A]))\n",
+        ] {
+            assert_eq!(notes(&read(source)), 1, "{source}");
+        }
+        assert_eq!(
+            table_texts(
+                "#let who = \"Made\"\n#let cell = table.cell.with(who)\n#let who = \"Called\"\n\
+                 #table(columns: 1, cell())\n"
+            ),
+            one_table(&[&["Made"]])
+        );
+        // In their own file, its names not imported here.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.typ"),
+            "#let n = footnote\n#let c = table.cell.with(n[A])\n#let wrap() = table.cell(n[B])\n\
+             #let f(body) = body\n#let g = f.with(n[C])\n",
+        )
+        .unwrap();
+        let doc = read_in(
+            "#import \"lib.typ\": c, wrap, g\n#table(columns: 2, c(), wrap())\n#g()\n",
+            dir.path(),
+        );
+        assert_eq!(notes(&doc), 3);
     }
 
     #[test]

@@ -7,23 +7,25 @@
 //! lists, and `#set math.equation(numbering: …)` its display equations.
 //!
 //! Styling (`set`/`show` rules, the settings given to `#text(…)` and the
-//! like, spacing) and code (`let`, loops) are dropped. What a call shows
-//! stays where typst shows it: inline, in the paragraph around the call,
-//! with its paragraph breaks and blocks breaking that paragraph, but in a
-//! box, which keeps what it holds in the line unless it can't be written
-//! there (a table). A function of typst's own shows the arguments its
-//! parameters take as content, and the string a value it makes is made of
-//! (`int("12")`). One the document defines shows the content and strings
-//! it's given for the parameters its body shows, or nothing if it returns
-//! a setting (`#let gap(x) = 1em`); one imported from where the reader
-//! can't see shows the content and strings it's given, but for strings
-//! before its content, where functions take their settings. A method of a
-//! value typst makes shows nothing (`state("x").update(…)`), and one of
-//! another value the document makes the content it's given. The names
-//! `#import` and `#let` bind are followed, into
-//! the `.typ` files imported from the input's folder, for the tables,
-//! grids and table parts they stand for, the arguments the functions and
-//! presets wrapping those give them (`#let wide(body) =
+//! like, spacing) and code (loops, conditions) are dropped. What a call
+//! shows stays where typst shows it: inline, in the paragraph around the
+//! call, with its paragraph breaks and blocks breaking that paragraph, but
+//! in a box, which keeps what it holds in the line unless it can't be
+//! written there (a table). A function of typst's own shows the arguments
+//! its parameters take as content, and the string a value it makes is made
+//! of (`int("12")`). One the document defines shows its body where that's
+//! plain markup (`#let thm(body) = [*Theorem.* #body]`), with what it's
+//! given in place of its parameters; else the content and strings it's
+//! given for the parameters its body shows, or nothing if it returns a
+//! setting (`#let gap(x) = 1em`). One imported from where the reader can't
+//! see shows the content and strings it's given, but for strings before
+//! its content, where functions take their settings. A method of a value
+//! typst makes shows nothing (`state("x").update(…)`), and one of another
+//! value the document makes the content it's given. The names `#import`
+//! and `#let` bind are followed, into the `.typ` files imported from the
+//! input's folder: to the strings and content they stand for, shown where
+//! they're placed, the tables, grids and table parts, the arguments the
+//! functions and presets wrapping those give them (`#let wide(body) =
 //! table.cell(colspan: 2, body)`), and the functions of typst's own they
 //! wrap under the same name (`#let link(..args) = std.link(..args)`).
 
@@ -54,7 +56,7 @@ use finish::{
     FRAME_MARK, HEADING_MARK, LABEL_LINK, MAX_REFERENCE_TEXT, QUOTE_MARK, REFERENCE_TEXT_PER_BYTE,
     equation_supplement, quoted_text, spend_on_reference,
 };
-use names::{Module, Name, Names, PartNames};
+use names::{Context, KeptNames, MadeAt, Module, Name, Names};
 use signature::{Given, std_symbol_text};
 use table::{MAX_GROWN_CELLS, array_items};
 use wrapper::{MAX_UNWRAPPED, Presets, UNWRAPPED_PER_BYTE};
@@ -292,11 +294,21 @@ struct Reader {
     /// here is the standard library's, if it has one (see
     /// [`Reader::resolve`]).
     names: Names,
-    /// The names the table parts made beforehand keep, in every file read
-    /// (see [`Name::Part`]).
-    part_names: PartNames,
-    /// The number `#set enum(start: …)` starts lists at, scoped like the
-    /// names.
+    /// The names the values made beforehand keep, in every file read (see
+    /// [`names::Made`]).
+    kept_names: KeptNames,
+    /// The code of the wrappers and presets bound so far, in every file
+    /// read, which gives arguments read as it was made (see
+    /// [`Reader::in_scope`]).
+    made_at: MadeAt,
+    /// The wrapper or preset whose own arguments the reader is reading, if
+    /// it is (see [`Reader::in_scope`]).
+    scope: Option<Rc<names::Made>>,
+    /// Where the reader was before it read the arguments of [`Reader::scope`],
+    /// which those its callers give are read in.
+    outside: Option<Context>,
+    /// The number `#set enum(start: …)` starts lists at, scoped as rules
+    /// are (see [`Reader::rules_scoped`]).
     enum_start: Option<u64>,
     /// The folder imported files must be in, canonical; `None` reads none.
     root: Option<PathBuf>,
@@ -829,6 +841,10 @@ impl Reader {
                     flow.end_list();
                     flow.push(self.content_flow(block));
                 }
+                Expr::Ident(_) | Expr::FieldAccess(_) => {
+                    flow.end_list();
+                    flow.push(self.placed(expr));
+                }
                 other => {
                     if !matches!(other, Expr::Space(_)) {
                         flow.end_list();
@@ -983,27 +999,27 @@ impl Reader {
     /// and the rules set there to it, so past it they mean what they did
     /// before.
     fn scoped<T>(&mut self, read: impl FnOnce(&mut Reader) -> T) -> T {
-        let enum_start = self.enum_start;
         self.names.open_scope();
         let out = self.rules_scoped(read);
         self.names.close_scope();
-        self.enum_start = enum_start;
         out
     }
 
     /// `read` the inside of `*…*`, `_…_`, a heading or a list, enum or term
     /// item. Typst scopes the rules set there to it, but not the names
-    /// bound: equations past it are numbered as before.
-    fn rules_scoped<T>(&mut self, read: impl FnOnce(&mut Reader) -> T) -> T {
+    /// bound: equations and lists past it are numbered as before (#93).
+    pub(super) fn rules_scoped<T>(&mut self, read: impl FnOnce(&mut Reader) -> T) -> T {
         let equation_numbering = self.equation_numbering.clone();
         let equation_supplement = self.equation_supplement.clone();
         let equation_block = self.equation_block;
         let text_lang = self.text_lang.clone();
+        let enum_start = self.enum_start;
         let out = read(self);
         self.equation_numbering = equation_numbering;
         self.equation_supplement = equation_supplement;
         self.equation_block = equation_block;
         self.text_lang = text_lang;
+        self.enum_start = enum_start;
         out
     }
 
@@ -1075,15 +1091,7 @@ impl Reader {
                 });
                 out.extend(term_item(term, description));
             }
-            // A symbol of typst's own (`#sym.arrow`, `#emoji.rocket`): its
-            // text. Other values the reader can't tell.
-            Expr::Ident(_) | Expr::FieldAccess(_) => {
-                if let Name::Function(path) = self.resolve(expr)
-                    && let Some(text) = std_symbol_text(&path)
-                {
-                    push_text(out, &text);
-                }
-            }
+            Expr::Ident(_) | Expr::FieldAccess(_) => out.extend(self.placed(expr).into_inlines()),
             // Code and values the reader doesn't run: dropped, and counted
             // where typst would show something. Show rules aren't counted
             // yet.
@@ -1093,6 +1101,32 @@ impl Reader {
                 }
             }
         }
+    }
+
+    /// What the name `expr` shows where it's placed: a string bound by
+    /// `#let` its text, and content its blocks and inlines, read as it was
+    /// made (see [`names::Made`]); a symbol of typst's own (`#sym.arrow`,
+    /// `#emoji.rocket`) its text. Other values the reader can't tell.
+    fn placed(&mut self, expr: Expr) -> Item {
+        let shown = match self.resolve(expr) {
+            Name::Str(text) => {
+                let Some(left) = self.unwrapping_left.checked_sub(text.len()) else {
+                    self.unwrapping_left = 0;
+                    return Item::Inlines(Vec::new());
+                };
+                self.unwrapping_left = left;
+                text.to_string()
+            }
+            Name::Content(made) => {
+                let item = self.read_made(&made, |reader, expr| reader.arg_item(expr));
+                return item.unwrap_or(Item::Inlines(Vec::new()));
+            }
+            Name::Function(path) => std_symbol_text(&path).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let mut out = Vec::new();
+        push_text(&mut out, &shown);
+        Item::Inlines(out)
     }
 
     fn attach_label(&mut self, label: &str, target: Option<Labelled>) {
@@ -1253,15 +1287,15 @@ impl Reader {
         read
     }
 
-    /// The text of a string or content argument.
+    /// The text of a string or content argument, or of a name for one.
     fn plain_text(&mut self, expr: Expr) -> String {
-        match expr {
-            Expr::Str(text) => text.get().to_string(),
-            Expr::ContentBlock(block) => {
-                quoted_text(&self.content_inlines(block)).trim().to_string()
-            }
-            _ => String::new(),
-        }
+        let content = match expr {
+            Expr::Str(text) => return text.get().to_string(),
+            Expr::ContentBlock(block) => self.content_inlines(block),
+            Expr::Ident(_) | Expr::FieldAccess(_) => trim(self.placed(expr).into_inlines()),
+            _ => return String::new(),
+        };
+        quoted_text(&content).trim().to_string()
     }
 
     /// What `call` shows (see [`Item`]); a note it makes is `last`, for a
@@ -1291,7 +1325,7 @@ impl Reader {
             // A block of its own, as typst lays an image out but in a box,
             // which keeps it in the line (see `Reader::boxed`).
             "image" => Item::blocks(
-                image(&args)
+                self.image(&args)
                     .map(|image| Block::Paragraph(vec![image]))
                     .into_iter()
                     .collect(),
@@ -1304,7 +1338,7 @@ impl Reader {
             },
             "footnote" => Item::Inlines(vec![self.footnote(&args, last)]),
             "quote" => self.quote(&args),
-            "raw" => raw(&args),
+            "raw" => self.raw(&args),
             "heading" => Item::blocks(self.heading_call(&args, last)),
             "list" | "enum" => Item::blocks(self.list(&name, &args).into_iter().collect()),
             // On its own, an item makes a list (see `Reader::flow`).
@@ -1330,7 +1364,7 @@ impl Reader {
             "text" => {
                 let (shown, rest): (Vec<Expr>, Vec<Expr>) = args
                     .positional()
-                    .partition(|&expr| matches!(expr, Expr::Str(_)) || self.is_content(expr));
+                    .partition(|&expr| self.is_string(expr) || self.is_content(expr));
                 // With none shown, its body is code the reader doesn't run;
                 // with one, the rest are settings. A value is one either way
                 // (`20pt`): typst takes no number for the body.
@@ -1380,14 +1414,17 @@ impl Reader {
         let (presets, callee) = Presets::of(callee);
         let args = &presets.give(args);
         let given = match &callee {
-            Name::Defined(signature) => self.custom_shown_args(args, Some(signature)),
+            Name::Defined(signature) => match self.spliced(signature, args) {
+                Some(item) => return item,
+                None => self.custom_shown_args(args, Some(signature)),
+            },
             // A method of a value (`names.join(", ")`): what it computes
             // the reader can't tell, and the strings it's given are what it
             // computes with, but the content it's given it shows
             // (`theme.callout[…]`).
             Name::Opaque if self.is_method(call.callee()) => {
                 let mut given = self.custom_shown_args(args, None);
-                given.retain(|(_, expr)| !matches!(expr, Expr::Str(_)));
+                given.retain(|&(_, expr)| !self.in_scope(expr, |reader| reader.is_string(expr)));
                 given
             }
             _ => self.custom_shown_args(args, None),
@@ -1407,10 +1444,13 @@ impl Reader {
             Some(Expr::FuncCall(inner))
                 if self.std_name(inner.callee()).as_deref() == Some("image") =>
             {
-                let mut image = image(&Args::new(inner.args()));
+                let mut image = self.image(&Args::new(inner.args()));
                 // The caption describes the image: it's the alt text
-                // unless empty.
-                let caption = args.named("caption").map(|c| self.plain_text(c));
+                // unless empty, or code, which is counted.
+                let caption = args.named("caption").map(|caption| {
+                    self.skip_arg(caption);
+                    self.plain_text(caption)
+                });
                 if let (Some(Inline::Image { alt, .. }), Some(caption)) = (&mut image, caption)
                     && !caption.is_empty()
                 {
@@ -1434,23 +1474,28 @@ impl Reader {
     }
 
     /// `#link(dest)[body]`: to a URL or a label, showing its body, or a
-    /// URL itself. One to anything else shows its body.
+    /// URL itself. One to anything else shows its body, and the code it's
+    /// given for its destination is counted (see [`Reader::skip_arg`]).
     fn link(&mut self, args: &Args) -> Vec<Inline> {
-        let url = match args.positional().next() {
-            Some(Expr::Str(url)) => url.get().to_string(),
-            Some(Expr::Label(label)) => format!("{LABEL_LINK}{}", label.get()),
-            _ => {
-                return match args.body() {
-                    Some(body) => self.inlines_of(body),
-                    None => Vec::new(),
-                };
+        let dest = args.positional().next();
+        let url = match dest {
+            Some(Expr::Label(label)) => Some(format!("{LABEL_LINK}{}", label.get())),
+            Some(dest) => self.string(dest),
+            None => None,
+        };
+        let Some(url) = url else {
+            if let Some(dest) = dest {
+                self.skip_arg(dest);
             }
+            return match args.body() {
+                Some(body) => self.inlines_of(body),
+                None => Vec::new(),
+            };
         };
         // `link(dest)[body]` puts the body second.
         let mut content = match args.positional().nth(1) {
-            Some(Expr::ContentBlock(block)) => self.content_inlines(block),
-            Some(Expr::Str(text)) => vec![Inline::Text(text.get().to_string())],
-            _ => Vec::new(),
+            Some(body) => self.inlines_of(body),
+            None => Vec::new(),
         };
         // An email address or a phone number shows without its scheme, as
         // typst shows it.
@@ -1466,6 +1511,45 @@ impl Reader {
             title: None,
             content,
         }]
+    }
+
+    /// `#image(path, alt: …)`. Typst takes a path starting with `/` from the
+    /// project's root, which is the input's folder: as a relative URL, it's
+    /// taken from there too. The code it's given for either is counted
+    /// (see [`Reader::skip_arg`]).
+    fn image(&self, args: &Args) -> Option<Inline> {
+        let alt = match args.named("alt") {
+            Some(alt) => self.string(alt).unwrap_or_else(|| {
+                self.skip_arg(alt);
+                String::new()
+            }),
+            None => String::new(),
+        };
+        let path = args.positional().next()?;
+        let Some(path) = self.string(path) else {
+            self.skip_arg(path);
+            return None;
+        };
+        Some(Inline::Image {
+            url: path.trim_start_matches('/').to_string(),
+            title: None,
+            alt,
+        })
+    }
+
+    /// `#raw(text)`: code, a block of it if it says.
+    fn raw(&self, args: &Args) -> Item {
+        let code = args
+            .positional()
+            .next()
+            .and_then(|text| self.string(text))
+            .unwrap_or_default();
+        if args.flag("block") {
+            let lang = args.named("lang").and_then(|lang| self.string(lang));
+            Item::blocks(vec![Block::Code { lang, code }])
+        } else {
+            Item::Inlines(vec![Inline::Code(code)])
+        }
     }
 
     /// `#footnote[body]`: the note's mark, its body appended to the notes;
@@ -1577,12 +1661,18 @@ impl Reader {
     }
 
     /// What the argument `expr` shows: `[…]` as it's written, a call's
-    /// content, a string's text, and so on.
+    /// content, a string's text, and so on, read where it's written (see
+    /// [`Reader::in_scope`]).
     fn arg_item(&mut self, expr: Expr) -> Item {
+        self.in_scope(expr, |reader| reader.read_arg_item(expr))
+    }
+
+    fn read_arg_item(&mut self, expr: Expr) -> Item {
         match expr {
             Expr::ContentBlock(block) => self.content_flow(block),
             Expr::FuncCall(call) => self.call(call, &mut None),
             Expr::Parenthesized(inner) => self.arg_item(inner.expr()),
+            Expr::Ident(_) | Expr::FieldAccess(_) => self.placed(expr),
             Expr::Raw(raw) if raw.block() => Item::blocks(vec![code_block(raw)]),
             Expr::Equation(eq) if eq.block() => Item::blocks(self.display_equation(eq, &mut None)),
             other => Item::Inlines(self.inlines_of(other)),
@@ -1753,16 +1843,19 @@ impl Reader {
         Block::Paragraph(term_item(term, description))
     }
 
-    /// The inline content of the argument `expr`, trimmed.
+    /// The inline content of the argument `expr`, trimmed, read where it's
+    /// written (see [`Reader::in_scope`]).
     fn inlines_of(&mut self, expr: Expr) -> Vec<Inline> {
-        // `[…]`, the argument most calls are given, is read straight away,
-        // without the stack `Reader::inline` takes.
-        if let Expr::ContentBlock(block) = expr {
-            return trim(self.content_flow(block).into_inlines());
-        }
-        let mut out = Vec::new();
-        self.inline(&mut out, expr, &mut None);
-        trim(out)
+        self.in_scope(expr, |reader| {
+            // `[…]`, the argument most calls are given, is read straight
+            // away, without the stack `Reader::inline` takes.
+            if let Expr::ContentBlock(block) = expr {
+                return trim(reader.content_flow(block).into_inlines());
+            }
+            let mut out = Vec::new();
+            reader.inline(&mut out, expr, &mut None);
+            trim(out)
+        })
     }
 }
 
@@ -2007,46 +2100,11 @@ impl<'a> Args<'a> {
     }
 }
 
-/// `#image(path, alt: …)`. Typst takes a path starting with `/` from the
-/// project's root, which is the input's folder: as a relative URL, it's
-/// taken from there too.
-fn image(args: &Args) -> Option<Inline> {
-    let Some(Expr::Str(path)) = args.positional().next() else {
-        return None;
-    };
-    let alt = match args.named("alt") {
-        Some(Expr::Str(alt)) => alt.get().to_string(),
-        _ => String::new(),
-    };
-    Some(Inline::Image {
-        url: path.get().trim_start_matches('/').to_string(),
-        title: None,
-        alt,
-    })
-}
-
 /// `node` as it's written, on one line.
 fn written(node: &SyntaxNode) -> Inline {
     let written = node.full_text();
     let words: Vec<&str> = written.split_whitespace().collect();
     Inline::Text(words.join(" "))
-}
-
-/// `#raw(text)`: code, a block of it if it says.
-fn raw(args: &Args) -> Item {
-    let code = match args.positional().next() {
-        Some(Expr::Str(text)) => text.get().to_string(),
-        _ => String::new(),
-    };
-    if args.flag("block") {
-        let lang = match args.named("lang") {
-            Some(Expr::Str(lang)) => Some(lang.get().to_string()),
-            _ => None,
-        };
-        Item::blocks(vec![Block::Code { lang, code }])
-    } else {
-        Item::Inlines(vec![Inline::Code(code)])
-    }
 }
 
 /// A raw block's code: its lines, without the fence's indentation.
@@ -2275,6 +2333,13 @@ mod tests {
         }
     }
 
+    /// The warnings reading `source` gives, as the user reads them.
+    pub(super) fn warned(source: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, warnings) = read_in_reporting(source, dir.path());
+        warnings.iter().map(Warning::message).collect()
+    }
+
     const SAMPLE: &str = r#"#set document(title: "Sample", author: ("Ann", "Bo"))
 #set text(lang: "en", region: "gb")
 #set page(margin: 2cm)
@@ -2355,6 +2420,28 @@ fn main() {}
             !md.contains("margin") && !md.contains("blue"),
             "styling dropped: {md}"
         );
+    }
+
+    /// `#set enum(start: …)` in `*…*`, `_…_`, a heading or a list item
+    /// numbers the lists there, and not those after it, as typst scopes
+    /// rules; a name bound there is bound after it, too (#93).
+    #[test]
+    fn enum_starts_set_in_strong_emph_headings_and_items_stay_there() {
+        for (source, kept) in [
+            ("*#set enum(start: 5); Bold text.*", "**Bold text.**"),
+            ("_#set enum(start: 5); Em text._", "*Em text.*"),
+            ("= Head #set enum(start: 5)", "# Head"),
+            ("- #set enum(start: 5)\n  + inside", "- 5. inside"),
+            ("*#let n = \"x\"; #set enum(start: 5); B* #n", "**B** x"),
+        ] {
+            let md = write::markdown::write(&read(&format!("{source}\n\n+ after\n+ second\n")));
+            for expected in [kept, "1. after\n2. second"] {
+                assert!(md.contains(expected), "{expected:?} in {md}");
+            }
+        }
+        // Set outside them, it holds past them.
+        let md = write::markdown::write(&read("#set enum(start: 5)\n*B*\n\n+ after\n"));
+        assert!(md.contains("5. after"), "{md}");
     }
 
     #[test]
@@ -2547,6 +2634,36 @@ fn main() {}
                     alt: "Alt".into(),
                 }]),
             ]
+        );
+    }
+
+    /// Code given to a link, for its body or its destination, and to an
+    /// image, for its path or its alt text, counts as code given to other
+    /// calls does (#112); strings and labels, written or bound, don't.
+    #[test]
+    fn code_given_to_links_and_images_is_counted() {
+        for source in [
+            "#link(\"https://example.com\", if true [Linked])",
+            "#link(if true { \"https://a.example\" } else { \"https://b.example\" })[Go]",
+            "#link(if true { \"https://a.example\" } else { \"https://b.example\" })",
+            "#link(\"https://example.com\")[#if true [Linked]]",
+            "#image(\"pic.png\", alt: if true { \"Alt\" } else { \"Other\" })",
+            "#image(if true { \"a.png\" } else { \"b.png\" })",
+            "#figure(image(\"pic.png\"), caption: if true [Captioned])",
+            "#figure([Body], caption: if true [Captioned])",
+        ] {
+            assert_eq!(
+                warned(source),
+                ["1 Typst condition wasn't evaluated at line 1"],
+                "{source}"
+            );
+        }
+        assert!(
+            warned(
+                "#let u = \"https://e.org\"\n#link(\"https://e.org\")[Go] #link(<x>)[Y] \
+                 #link(u)[Z] #link(u, \"Z\") #image(\"a.png\", alt: \"A\") #image(u, alt: u)\n"
+            )
+            .is_empty()
         );
     }
 
@@ -3302,5 +3419,26 @@ fn main() {}
             read_on_worker_stack(nest("box", 70, "x")),
             [para(vec![text("A x B")])]
         );
+    }
+
+    #[test]
+    fn placed_string_doubling_stays_bounded() {
+        let big = "a".repeat(10_000);
+        let mut source = format!("#let s = \"{big}\"\n#let c0 = [#s#s]\n");
+        for n in 1..=20 {
+            source.push_str(&format!("#let c{n} = [#c{0}#c{0}]\n", n - 1));
+        }
+        source.push_str("#c20\n");
+        let doc = read(&source);
+        let total: usize = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(inlines) => Some(inline_text(inlines).len()),
+                _ => None,
+            })
+            .sum();
+        let budget = MAX_UNWRAPPED.max(source.len() * UNWRAPPED_PER_BYTE);
+        assert!(total > 0 && total <= budget, "{total} not in 1..={budget}");
     }
 }
